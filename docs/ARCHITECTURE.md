@@ -148,6 +148,32 @@ kinds of remote computer:
 decide. [apple-screen-sharing-notes.md](apple-screen-sharing-notes.md) has
 the measurements behind these rules.
 
+### Smart Keyboard on iPhone and iPad
+
+Smart Keyboard keeps focus intent in the iOS canvas. After an intentional tap,
+it first checks whether Apple Screen Sharing sent a cursor-shape update that
+looks like a text cursor, then uses a bounded Vision pass around the tap. Nearby
+text geometry is supporting evidence only: a cursor or selection change, or a
+recently recognized editable context, must corroborate it. If Vision remains
+uncertain and the system model is available, a structured Foundation Models
+request classifies the tap using two temporary regions from the current remote
+frame. Analysis runs locally; recognized text and image data are not logged or
+stored. Every delayed result is checked against the interaction generation,
+session state, display size, secure-input state, and keyboard availability
+before it can show the keyboard.
+
+The remote protocol does not provide a verified text-focus signal. CursorImage
+(`0x450`) and KeyboardInputSource (`0x455`) are reverse-engineered Apple
+Screen Sharing records, not public Apple focus APIs. The cursor record carries
+a cursor image, so its shape is only a heuristic; KeyboardInputSource can
+indicate secure-event-input state but does not indicate text focus. Image
+attachments to the on-device Foundation Models API require iOS 27; on earlier
+systems, or when the model is unavailable or uncertain, detection uses native
+cursor and Vision evidence and may leave the keyboard closed. See the
+[multimodal prompting documentation](https://developer.apple.com/documentation/foundationmodels/analyzing-images-with-multimodal-prompting),
+[SystemLanguageModel availability](https://developer.apple.com/documentation/foundationmodels/systemlanguagemodel),
+and the reverse-engineered [iShareScreen protocol notes](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md).
+
 ## The library and sync
 
 The library is one JSON document: computers, groups, and a record of what was
