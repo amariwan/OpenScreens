@@ -130,6 +130,7 @@ public final class RemoteSession: Identifiable {
     private var credentialPrompt: CredentialPrompt?
     private var hostKeyPrompt: HostKeyPrompt?
     private var failureMessage: String?
+    public private(set) var credentialSaveError: String?
     /// Set while a magic packet is on its way and the computer is given time
     /// to wake.
     public private(set) var isWaking = false
@@ -141,6 +142,8 @@ public final class RemoteSession: Identifiable {
     @ObservationIgnored private var observationTask: Task<Void, Never>?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
     @ObservationIgnored private var pendingCredentials: (username: String?, password: String, remember: Bool)?
+    @ObservationIgnored private var initialPassword: String?
+    @ObservationIgnored private var successfulCredentials: (screenSharing: String?, ssh: String?)?
     /// What the user typed when asked to sign in to the SSH server.
     @ObservationIgnored private var enteredTunnelCredentials: (username: String, password: String, remember: Bool)?
     @ObservationIgnored private var hostKeyAnswer: CheckedContinuation<Bool, Never>?
@@ -186,6 +189,7 @@ public final class RemoteSession: Identifiable {
         library: LibraryStore,
         credentials: CredentialStore,
         settings: AppSettings,
+        initialPassword: String? = nil,
         sshKeys: SSHKeyStore = SSHKeyStore(storage: InMemorySecretStorage()),
         knownHosts: KnownHostsStore = KnownHostsStore(fileURL: nil),
         trustedServers: KnownHostsStore = .screenSharingServers(fileURL: nil),
@@ -196,6 +200,7 @@ public final class RemoteSession: Identifiable {
         self.persistsSettings = persistsSettings
         self.library = library
         self.credentials = credentials
+        self.initialPassword = initialPassword
         self.appSettings = settings
         self.sshKeys = sshKeys
         self.knownHosts = knownHosts
@@ -307,6 +312,21 @@ public final class RemoteSession: Identifiable {
         engine.presentedFramebufferRegion?.origin ?? .zero
     }
 
+    /// Whether this server explicitly negotiated Apple's native digitizer
+    /// input message. False means `.touch` uses the existing gesture fallback.
+    public var supportsNativeTouchInput: Bool {
+        engine.supportsNativeTouchInput && !settings.observeOnly
+    }
+
+    /// Whether the active session negotiated a client-sized remote display.
+    /// The engine's existing resize path also checks the selected display and
+    /// server capabilities before sending a resolution request.
+    public var supportsKeyboardDisplayResize: Bool {
+        settings.resolution == .matchWindow
+            && engine.configuration.displaySizingMode == .matchClient
+            && isConnected
+    }
+
     public var modifierConvention: ModifierConvention {
         if engine.serverUsesAppleModifierConvention {
             return .apple
@@ -329,8 +349,22 @@ public final class RemoteSession: Identifiable {
     public func start() {
         guard !hasEnded, engine.connectionState.canConnect, connectTask == nil else { return }
         failureMessage = nil
-        let saved = credentials.password(for: computer.id)
         let username = computer.username?.trimmingCharacters(in: .whitespaces) ?? ""
+        let saved: String?
+        if let initialPassword {
+            saved = initialPassword
+        } else {
+            do {
+                saved = try credentials.readPassword(for: computer.id)
+            } catch {
+                credentialPrompt = CredentialPrompt(
+                    message: credentialReadMessage(for: error),
+                    username: username,
+                    asksForUsername: computer.kind.isApple)
+                return
+            }
+        }
+        initialPassword = nil
 
         // A Mac always signs in with an account, so there is no point dialing
         // without one. Other servers may accept a connection with no password.
@@ -391,6 +425,13 @@ public final class RemoteSession: Identifiable {
                 return
             case .unreadableKey(let reason):
                 failureMessage = "The SSH key chosen for this computer could not be read from the keychain. \(reason)"
+                return
+            case .unreadablePassword(let user, let reason):
+                credentialPrompt = CredentialPrompt(
+                    purpose: .secureTunnel,
+                    message: "The saved SSH password could not be read from Apple Keychain. \(reason)",
+                    username: user,
+                    asksForUsername: computer.ssh.username.isEmpty)
                 return
             }
         }
@@ -466,6 +507,7 @@ public final class RemoteSession: Identifiable {
         case missingKey
         /// The key may be there, but the keychain would not give it up.
         case unreadableKey(String)
+        case unreadablePassword(username: String, reason: String)
     }
 
     /// Who to be on the SSH server.
@@ -494,8 +536,20 @@ public final class RemoteSession: Identifiable {
             return username.isEmpty ? .needsSignIn(username: "") : .ready(username: username, credential: .key(key))
         case .password:
             let tunnelsToItself = ssh.host.trimmingCharacters(in: .whitespaces).isEmpty
+            let savedPassword: String?
+            if enteredTunnelCredentials != nil {
+                savedPassword = nil
+            } else {
+                do {
+                    savedPassword = try credentials.readPassword(for: computer.id, kind: .ssh)
+                } catch {
+                    return .unreadablePassword(
+                        username: username,
+                        reason: error.localizedDescription)
+                }
+            }
             let password = enteredTunnelCredentials?.password
-                ?? credentials.password(for: computer.id, kind: .ssh)
+                ?? savedPassword
                 ?? (tunnelsToItself && !screenSharingPassword.isEmpty ? screenSharingPassword : nil)
             guard let password, !username.isEmpty else {
                 return .needsSignIn(username: username)
@@ -826,6 +880,8 @@ public final class RemoteSession: Identifiable {
 
     private func didConnect() {
         connectedAt = .now
+        var screenSharingPassword: String?
+        var sshPassword: String?
         if desktopSizeAtConnect == nil, remoteSize.width > 0 {
             desktopSizeAtConnect = remoteSize
         }
@@ -835,17 +891,33 @@ public final class RemoteSession: Identifiable {
                 computer.username = pending.username
                 if isSaved { library.update(computer.id) { $0.username = pending.username } }
             }
-            if pending.remember {
-                try? credentials.setPassword(pending.password, for: computer.id)
+            if pending.remember, isSaved {
+                do {
+                    try credentials.setPassword(pending.password, for: computer.id)
+                } catch {
+                    screenSharingPassword = pending.password
+                    credentialSaveError = credentialSaveMessage(for: error)
+                }
+            } else if !isSaved, !pending.password.isEmpty {
+                screenSharingPassword = pending.password
             }
         }
         if let entered = enteredTunnelCredentials, entered.remember, isSaved {
-            try? credentials.setPassword(entered.password, for: computer.id, kind: .ssh)
+            do {
+                try credentials.setPassword(entered.password, for: computer.id, kind: .ssh)
+            } catch {
+                sshPassword = entered.password
+                credentialSaveError = credentialSaveMessage(for: error)
+            }
             if computer.ssh.username != entered.username, entered.username != computer.username {
                 computer.ssh.username = entered.username
                 library.update(computer.id) { $0.ssh.username = entered.username }
             }
+        } else if let entered = enteredTunnelCredentials, !isSaved, !entered.password.isEmpty {
+            sshPassword = entered.password
         }
+        enteredTunnelCredentials = nil
+        successfulCredentials = (screenSharingPassword, sshPassword)
         if isSaved {
             library.markConnected(computer.id)
         }
@@ -930,9 +1002,74 @@ public final class RemoteSession: Identifiable {
     /// Adds a quick connection to the library.
     public func saveToLibrary() {
         guard !isSaved else { return }
-        computer = library.add(computer)
+        if let existing = library.existingComputer(host: computer.host, port: computer.port) {
+            var updated = existing
+            if !computer.name.isEmpty {
+                updated.name = computer.name
+            }
+            if let username = computer.username, !username.isEmpty {
+                updated.username = username
+            }
+            updated.settings = computer.settings
+            updated.ssh = computer.ssh
+            library.update(updated)
+            computer = updated
+        } else {
+            computer = library.add(computer)
+        }
         isSaved = true
         library.markConnected(computer.id)
+    }
+
+    /// Whether a successful connection has credentials that can be saved
+    /// after the user explicitly agrees.
+    public var canRememberSuccessfulCredentials: Bool {
+        guard let successfulCredentials else { return false }
+        return successfulCredentials.screenSharing != nil || successfulCredentials.ssh != nil
+    }
+
+    /// Whether the newly connected computer is still absent from the library.
+    public var canOfferSaveToLibrary: Bool {
+        !isSaved && library.existingComputer(host: computer.host, port: computer.port) == nil
+    }
+
+    /// Saves credentials from this connection only after an explicit choice.
+    public func rememberSuccessfulCredentials() {
+        guard let successfulCredentials, isSaved else { return }
+        do {
+            if let password = successfulCredentials.screenSharing {
+                try credentials.setPassword(password, for: computer.id)
+            }
+            if let password = successfulCredentials.ssh {
+                try credentials.setPassword(password, for: computer.id, kind: .ssh)
+            }
+            self.successfulCredentials = nil
+            credentialSaveError = nil
+        } catch {
+            credentialSaveError = credentialSaveMessage(for: error)
+        }
+    }
+
+    private func credentialSaveMessage(for error: Error) -> String {
+        String(
+            localized: "Could not save all credentials to Apple Keychain. Some credentials may already be stored. \(error.localizedDescription)",
+            bundle: .module)
+    }
+
+    private func credentialReadMessage(for error: Error) -> String {
+        String(
+            localized: "Could not read the saved password from Apple Keychain. Enter it again. \(error.localizedDescription)",
+            bundle: .module)
+    }
+
+    public func dismissCredentialSaveError() {
+        credentialSaveError = nil
+    }
+
+    /// Drops temporary credentials when the user declines to remember them.
+    public func discardSuccessfulCredentials() {
+        successfulCredentials = nil
+        credentialSaveError = nil
     }
 
     /// Tells the remote computer how much room there is, so a desktop that
@@ -1062,6 +1199,15 @@ public final class RemoteSession: Identifiable {
         pointerButtonsDown = buttons
         let wire = wirePoint(point)
         engine.sendPointerEvent(buttonMask: buttons.rawValue, x: wire.x, y: wire.y)
+    }
+
+    /// Sends one native direct-contact phase using framebuffer coordinates.
+    public func nativeTouch(id: Int64, phase: AppleHIDTouchPhase, at point: CGPoint) {
+        if phase == .began || phase == .moved {
+            guard canSendInput, supportsNativeTouchInput else { return }
+        }
+        let wire = wirePoint(point)
+        engine.sendNativeTouch(id: id, phase: phase, x: wire.x, y: wire.y)
     }
 
     public func click(_ button: PointerButtons = .left, at point: CGPoint, count: Int = 1) {

@@ -55,19 +55,27 @@ enum DebugAutomation {
 
     static func runIfRequested(model: AppModel, present: @escaping (RemoteSession) -> Void) {
         let environment = ProcessInfo.processInfo.environment
+        if let level = environment["OPENSCREENS_ENGINE_LOG"] {
+            let engineLogQueue = DispatchQueue(
+                label: "com.openscreens.debug-engine-log",
+                qos: .utility)
+            // Install before the scripted-connection guard so manual DEBUG
+            // sessions can capture the same engine diagnostics. The relay
+            // calls its sink on producer threads, so keep writes off them.
+            VNCDebugLogging.install(minimumLevel: level) {
+                [engineLogQueue] level, category, message in
+                engineLogQueue.async {
+                    FileHandle.standardError.write(
+                        Data("[engine \(level) \(category)] \(message)\n".utf8))
+                }
+            }
+        }
         guard !didStart,
               let address = environment["OPENSCREENS_CONNECT"],
               var target = ConnectionTarget(text: address) else { return }
         didStart = true
         if environment["OPENSCREENS_STATISTICS"] == "1" {
             model.settings.showsStatisticsOverlay = true
-        }
-        if let level = environment["OPENSCREENS_ENGINE_LOG"] {
-            // The engine logs privately to the system log, which cannot be
-            // read back; this is the same stream on standard error.
-            VNCDebugLogging.install(minimumLevel: level) { level, category, message in
-                FileHandle.standardError.write(Data("[engine \(level) \(category)] \(message)\n".utf8))
-            }
         }
         if let kind = environment["OPENSCREENS_KIND"].flatMap(ComputerKind.init(rawValue:)) {
             target.kind = kind

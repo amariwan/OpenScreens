@@ -9,7 +9,10 @@ import OpenScreensCore
 public final class AppModel {
     public let library: LibraryStore
     public let settings: AppSettings
+    /// Whether this app build is signed with the iCloud key-value entitlement.
+    public let supportsICloudSync: Bool
     public let credentials: CredentialStore
+    public private(set) var operationError: String? = nil
     public let sessions: SessionManager
 
     /// Computers advertising screen sharing on the local network.
@@ -83,6 +86,8 @@ public final class AppModel {
             : PreviewStore.shared
         self.library = library
         self.settings = settings
+        supportsICloudSync =
+            Bundle.main.object(forInfoDictionaryKey: "OpenScreensICloudSyncEnabled") as? String == "YES"
         self.credentials = credentials
         self.sshKeys = sshKeys
         self.knownHosts = knownHosts
@@ -103,7 +108,7 @@ public final class AppModel {
         library.onChange = { [sync] document in
             sync.libraryDidChange(document)
         }
-        sync.isEnabled = settings.syncsWithICloud
+        sync.isEnabled = settings.syncsWithICloud && supportsICloudSync
         library.writeAutomaticBackupIfNeeded()
         followSettings()
         updates.isBusy = { [sessions] in
@@ -195,13 +200,14 @@ public final class AppModel {
 
     /// Applies preference changes that switch a service on or off.
     private func followSettings() {
-        settingsTask = Task { [weak self, settings] in
+        let supportsICloudSync = self.supportsICloudSync
+        settingsTask = Task { [weak self, settings, supportsICloudSync] in
             let watched = Observations {
                 WatchedSettings(
                     nearby: settings.showsNearbyComputers,
                     tailscale: settings.tailscaleEnabled,
                     tailnet: settings.tailnet,
-                    sync: settings.syncsWithICloud)
+                    sync: settings.syncsWithICloud && supportsICloudSync)
             }
             var isFirst = true
             for await value in watched {
@@ -248,13 +254,29 @@ public final class AppModel {
     // MARK: - Library actions that involve more than the store
 
     /// Removes computers along with their saved passwords and previews.
-    public func delete(_ ids: Set<Computer.ID>) {
+    @discardableResult
+    public func delete(_ ids: Set<Computer.ID>) -> Bool {
+        operationError = nil
+        var firstError: (any Error)?
         for id in ids {
-            credentials.deleteAll(for: id)
+            do {
+                try credentials.deleteAll(for: id)
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError {
+            operationError = String(
+                localized: "Could not remove all saved passwords from Apple Keychain. Some may already have been removed; no computers were deleted. \(firstError.localizedDescription)",
+                bundle: .module)
+            return false
+        }
+        for id in ids {
             previews.remove(for: id)
             sessions.closeSessions(for: id)
         }
         library.delete(ids)
+        return true
     }
 
     /// Erases the library, trusted hosts, previews and preferences.
@@ -266,22 +288,49 @@ public final class AppModel {
     ///   is left alone, because iCloud Keychain would carry a removal to the
     ///   other devices too.
     public func eraseAllContent(everywhere: Bool) {
+        operationError = nil
+        if everywhere {
+            do {
+                try credentials.eraseEverything()
+            } catch {
+                operationError = String(
+                    localized: "Could not erase saved credentials from Apple Keychain. No computers were erased. \(error.localizedDescription)",
+                    bundle: .module)
+                return
+            }
+        }
         sessions.closeAll()
         if everywhere {
             library.eraseAll()
-            credentials.eraseEverything()
         } else {
             sync.isEnabled = false
             library.eraseThisDeviceOnly()
         }
-        // This also starts the list afresh when it could not be read.
-        try? knownHosts.removeAll()
-        try? trustedServers.removeAll()
+        var firstError: (any Error)?
+        do {
+            try knownHosts.removeAll()
+        } catch {
+            firstError = error
+        }
+        do {
+            try trustedServers.removeAll()
+        } catch {
+            firstError = firstError ?? error
+        }
         previews.removeAll()
         settings.reset()
         if !everywhere {
             settings.syncsWithICloud = false
         }
+        if let firstError {
+            operationError = String(
+                localized: "The library was erased, but some trusted servers could not be removed. \(firstError.localizedDescription)",
+                bundle: .module)
+        }
+    }
+
+    public func dismissOperationError() {
+        operationError = nil
     }
 }
 
@@ -397,22 +446,17 @@ public final class SessionManager {
             library: library,
             credentials: credentials,
             settings: settings,
+            initialPassword: target.password,
             sshKeys: sshKeys,
             knownHosts: knownHosts,
             trustedServers: trustedServers,
             previews: previews)
-        if let password = target.password, !password.isEmpty {
-            try? credentials.setPassword(password, for: computer.id)
-        }
         sessions.append(session)
         return session
     }
 
     public func close(_ session: RemoteSession) {
         session.end()
-        if !session.isSaved {
-            credentials.deleteAll(for: session.computer.id)
-        }
         sessions.removeAll { $0.id == session.id }
     }
 
