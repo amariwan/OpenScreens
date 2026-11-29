@@ -11,6 +11,7 @@ struct TailscaleSettingsPane: View {
     @State private var clientID = ""
     @State private var clientSecret = ""
     @State private var hasSavedCredentials = false
+    @State private var savedSecretNames = Set<String>()
     @State private var saveError: String?
 
     private typealias Names = TailscaleCredentials.SecretName
@@ -96,7 +97,7 @@ struct TailscaleSettingsPane: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: refreshSavedState)
-        .alert("Couldn't Save", isPresented: Binding(
+        .alert("Keychain Error", isPresented: Binding(
             get: { saveError != nil },
             set: { if !$0 { saveError = nil } })
         ) {
@@ -133,11 +134,30 @@ struct TailscaleSettingsPane: View {
     }
 
     private func savedPrompt(_ name: String, otherwise: String) -> String {
-        model.credentials.secret(named: name) != nil ? "Saved" : otherwise
+        savedSecretNames.contains(name) ? "Saved" : otherwise
     }
 
     private func refreshSavedState() {
-        hasSavedCredentials = TailscaleCredentials.saved(in: model.credentials) != nil
+        let credentials = model.credentials
+        let names = [Names.accessToken, Names.oauthClientID, Names.oauthClientSecret]
+        Task {
+            do {
+                let saved = try await Task.detached(priority: .userInitiated) {
+                    try names.filter { try credentials.readSecret(named: $0) != nil }
+                }.value
+                guard !Task.isCancelled else { return }
+                savedSecretNames = Set(saved)
+                hasSavedCredentials = !saved.isEmpty
+                saveError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Keep removal available when the keychain cannot say whether
+                // credentials exist; treating an unreadable keychain as empty
+                // would hide the only recovery action.
+                hasSavedCredentials = true
+                saveError = "Could not read saved Tailscale credentials from Apple Keychain. \(error.localizedDescription)"
+            }
+        }
     }
 
     private func save() {
@@ -164,8 +184,13 @@ struct TailscaleSettingsPane: View {
     }
 
     private func removeCredentials() {
-        for name in [Names.accessToken, Names.oauthClientID, Names.oauthClientSecret] {
-            try? model.credentials.setSecret(nil, named: name)
+        do {
+            for name in [Names.accessToken, Names.oauthClientID, Names.oauthClientSecret] {
+                try model.credentials.setSecret(nil, named: name)
+            }
+        } catch {
+            saveError = "Could not remove all Tailscale credentials from Apple Keychain. Some may already have been removed. \(error.localizedDescription)"
+            return
         }
         refreshSavedState()
         Task { await model.tailscale.refresh() }

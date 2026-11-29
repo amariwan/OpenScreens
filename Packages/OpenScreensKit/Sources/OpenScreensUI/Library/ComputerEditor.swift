@@ -28,6 +28,10 @@ struct ComputerEditor: View {
     @State private var passwordEdited = false
     @State private var sshPassword = ""
     @State private var sshPasswordEdited = false
+    @State private var didSaveComputer = false
+    @State private var credentialSaveError: String?
+    @State private var credentialReadError: String?
+    @State private var savedPasswordKinds = Set<String>()
     @State private var tagsText: String
 
     init(request: Request) {
@@ -69,6 +73,39 @@ struct ComputerEditor: View {
                     Button(isNew ? "Add" : "Save", action: save)
                         .disabled(!canSave)
                 }
+            }
+            .alert(
+                "Couldn’t Save Credentials",
+                isPresented: Binding(
+                    get: { credentialSaveError != nil },
+                    set: { if !$0 { credentialSaveError = nil } })
+            ) {
+                Button("Retry") { save() }
+                Button("Keep Editing", role: .cancel) { credentialSaveError = nil }
+            } message: {
+                Text(credentialSaveError ?? "")
+            }
+        }
+        .task(id: draft.id) {
+            guard !isNew else { return }
+            let computerID = draft.id
+            let credentials = model.credentials
+            do {
+                let savedKinds = try await Task.detached(priority: .userInitiated) {
+                    try CredentialStore.Kind.allCases.reduce(into: Set<String>()) { kinds, kind in
+                        if try credentials.readPassword(for: computerID, kind: kind) != nil {
+                            kinds.insert(kind.rawValue)
+                        }
+                    }
+                }.value
+                guard !Task.isCancelled, draft.id == computerID else { return }
+                savedPasswordKinds = savedKinds
+                credentialReadError = nil
+            } catch {
+                guard !Task.isCancelled, draft.id == computerID else { return }
+                credentialReadError = String(
+                    localized: "Could not read saved passwords from Apple Keychain. \(error.localizedDescription)",
+                    bundle: .module)
             }
         }
         #if os(macOS)
@@ -141,7 +178,13 @@ struct ComputerEditor: View {
         } header: {
             Text("Sign In")
         } footer: {
-            Text("Passwords are stored in your keychain, never in the library file. Leave the password empty to be asked each time.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Passwords are stored in your keychain, never in the library file. Leave the password empty to be asked each time.")
+                if let credentialReadError {
+                    Text(credentialReadError)
+                        .foregroundStyle(.red)
+                }
+            }
         }
     }
 
@@ -242,7 +285,9 @@ struct ComputerEditor: View {
     }
 
     private func storedPasswordPrompt(kind: CredentialStore.Kind) -> String {
-        !isNew && model.credentials.hasPassword(for: draft.id, kind: kind) ? "Saved" : "Optional"
+        if savedPasswordKinds.contains(kind.rawValue) { return "Saved" }
+        if credentialReadError != nil { return "Unavailable" }
+        return "Optional"
     }
 
     // MARK: - Saving
@@ -258,17 +303,25 @@ struct ComputerEditor: View {
             .filter { !$0.isEmpty }
 
         let saved: Computer
-        if isNew {
+        if isNew, !didSaveComputer {
             saved = model.library.add(draft)
+            didSaveComputer = true
         } else {
             model.library.update(draft)
             saved = draft
         }
-        if passwordEdited {
-            try? model.credentials.setPassword(password, for: saved.id, kind: .screenSharing)
-        }
-        if sshPasswordEdited {
-            try? model.credentials.setPassword(sshPassword, for: saved.id, kind: .ssh)
+        do {
+            if passwordEdited {
+                try model.credentials.setPassword(password, for: saved.id, kind: .screenSharing)
+            }
+            if sshPasswordEdited {
+                try model.credentials.setPassword(sshPassword, for: saved.id, kind: .ssh)
+            }
+        } catch {
+            credentialSaveError = String(
+                localized: "Could not save all credentials to Apple Keychain. Some credentials may already be stored. \(error.localizedDescription)",
+                bundle: .module)
+            return
         }
         dismiss()
     }

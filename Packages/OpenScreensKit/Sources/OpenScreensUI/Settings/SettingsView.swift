@@ -381,19 +381,21 @@ struct PrivacySettingsPane: View {
                 Text("Previews are small pictures of each computer's screen from your last session, shown in the library. They stay on this device.")
             }
 
-            Section {
-                Toggle("Sync Library with iCloud", isOn: $settings.syncsWithICloud)
-                if settings.syncsWithICloud {
-                    LabeledContent("Status") {
-                        Text(syncStatus)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
+            if model.supportsICloudSync {
+                Section {
+                    Toggle("Sync Library with iCloud", isOn: $settings.syncsWithICloud)
+                    if settings.syncsWithICloud {
+                        LabeledContent("Status") {
+                            Text(syncStatus)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
                     }
+                } header: {
+                    Text("iCloud")
+                } footer: {
+                    Text("Keeps your computers and groups the same on all your devices. Passwords are never part of that: they stay in your keychain, and travel between devices only through iCloud Keychain if you use it.")
                 }
-            } header: {
-                Text("iCloud")
-            } footer: {
-                Text("Keeps your computers and groups the same on all your devices. Passwords are never part of that: they stay in your keychain, and travel between devices only through iCloud Keychain if you use it.")
             }
 
             Section {
@@ -466,7 +468,15 @@ struct PrivacySettingsPane: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Erasing on all your devices removes every saved computer through iCloud, along with every saved password and SSH key. Erasing this device only removes the library, trusted servers, previews and preferences here, turns iCloud sync off on this device, and leaves your keychain alone. Neither can be undone.")
+            Text("Erasing on all your devices removes every saved computer through iCloud, along with every saved credential, including passwords and SSH keys. Erasing this device only removes the library, trusted servers, previews and preferences here, turns iCloud sync off on this device, and leaves your keychain alone. Neither can be undone.")
+        }
+        .alert("Couldn't Complete Erasure", isPresented: Binding(
+            get: { model.operationError != nil },
+            set: { if !$0 { model.dismissOperationError() } })
+        ) {
+            Button("OK", role: .cancel) { model.dismissOperationError() }
+        } message: {
+            Text(model.operationError ?? "")
         }
     }
 

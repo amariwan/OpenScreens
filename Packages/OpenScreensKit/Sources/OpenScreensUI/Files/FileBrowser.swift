@@ -76,6 +76,9 @@ public final class FileBrowser: Identifiable {
     public private(set) var transfers: [Transfer] = []
     /// What went wrong with the last thing the user asked for.
     public var errorMessage: String?
+    public var canRetryRememberingSignIn: Bool {
+        entered?.remember == true
+    }
     public var showsHiddenFiles = false {
         didSet { applyListing() }
     }
@@ -137,21 +140,36 @@ public final class FileBrowser: Identifiable {
     private enum Identity {
         case ready(username: String, credential: SSHCredential)
         case needsSignIn(username: String)
+        case unreadableCredential(reason: String)
     }
 
     /// On a Mac, Remote Login is the same account as screen sharing, so the
     /// saved name and password are tried before asking.
     private func identity() -> Identity {
         let username = entered?.username ?? savedUsername
-        // A key that cannot be read is passed over like one that is not
-        // there, and the user is asked to sign in with a password instead.
         if entered == nil, tunnelsToItself, computer.ssh.authentication == .key,
-           let keyID = computer.ssh.keyID, let key = try? sshKeys.privateKey(for: keyID), !username.isEmpty {
-            return .ready(username: username, credential: .key(key))
+           let keyID = computer.ssh.keyID, !username.isEmpty {
+            do {
+                if let key = try sshKeys.privateKey(for: keyID) {
+                    return .ready(username: username, credential: .key(key))
+                }
+            } catch {
+                return .unreadableCredential(reason: error.localizedDescription)
+            }
         }
-        let password = entered?.password
-            ?? (tunnelsToItself ? credentials.password(for: computer.id, kind: .ssh) : nil)
-            ?? credentials.password(for: computer.id, kind: .screenSharing)
+        let password: String?
+        do {
+            if let entered {
+                password = entered.password
+            } else if tunnelsToItself,
+                      let sshPassword = try credentials.readPassword(for: computer.id, kind: .ssh) {
+                password = sshPassword
+            } else {
+                password = try credentials.readPassword(for: computer.id, kind: .screenSharing)
+            }
+        } catch {
+            return .unreadableCredential(reason: error.localizedDescription)
+        }
         guard let password, !password.isEmpty, !username.isEmpty else {
             return .needsSignIn(username: username)
         }
@@ -165,6 +183,10 @@ public final class FileBrowser: Identifiable {
         switch identity() {
         case .needsSignIn(let username):
             phase = .signIn(SignInPrompt(message: nil, username: username))
+        case .unreadableCredential(let reason):
+            phase = .signIn(SignInPrompt(
+                message: "A saved credential could not be read from Apple Keychain. Enter it again. \(reason)",
+                username: savedUsername))
         case .ready(let username, let credential):
             connect(username: username, credential: credential)
         }
@@ -277,15 +299,37 @@ public final class FileBrowser: Identifiable {
     }
 
     private func rememberSignInIfAsked() {
-        guard let entered, entered.remember,
-              credentials.password(for: computer.id, kind: .screenSharing) != entered.password else { return }
-        try? credentials.setPassword(entered.password, for: computer.id, kind: .ssh)
+        guard let entered else { return }
+        guard entered.remember else {
+            self.entered = nil
+            return
+        }
+        retryRememberingSignIn()
+    }
+
+    func retryRememberingSignIn() {
+        guard let entered, entered.remember else { return }
+        do {
+            try credentials.setPassword(entered.password, for: computer.id, kind: .ssh)
+            self.entered = nil
+            errorMessage = nil
+        } catch {
+            errorMessage = String(
+                localized: "Could not save the SSH password to Apple Keychain. \(error.localizedDescription)",
+                bundle: .module)
+        }
+    }
+
+    func discardRememberingSignIn() {
+        entered = nil
+        errorMessage = nil
     }
 
     /// Ends the connection. Transfers still under way are stopped.
     public func close() {
         guard !isClosed else { return }
         isClosed = true
+        entered = nil
         answerHostKey(trust: false)
         connectTask?.cancel()
         runner?.cancel()

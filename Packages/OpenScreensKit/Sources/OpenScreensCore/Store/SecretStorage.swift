@@ -275,8 +275,9 @@ public final class InMemorySecretStorage: SecretStorage {
 
 /// Passwords for saved computers.
 ///
-/// A password that cannot be read is treated here like one that was never
-/// saved: the user is asked for it, which is what happens without one.
+/// Credential lookups that must distinguish an absent value from a keychain
+/// failure should use the throwing `read` methods. The nonthrowing methods
+/// retain their best-effort behavior for existing callers.
 public struct CredentialStore: Sendable {
     public enum Kind: String, CaseIterable, Sendable {
         /// The screen sharing (VNC or macOS account) password.
@@ -295,12 +296,15 @@ public struct CredentialStore: Sendable {
         "computer.\(id.uuidString).\(kind.rawValue)"
     }
 
+    /// Best-effort lookup; use ``readPassword(for:kind:)`` when a storage
+    /// failure must be distinguished from a missing password.
     public func password(for id: UUID, kind: Kind = .screenSharing) -> String? {
-        stored(account(id, kind))
+        try? readPassword(for: id, kind: kind)
     }
 
-    private func stored(_ account: String) -> String? {
-        (try? storage.data(account: account)).flatMap { String(data: $0, encoding: .utf8) }
+    /// Reads a saved password and preserves keychain and decoding failures.
+    public func readPassword(for id: UUID, kind: Kind = .screenSharing) throws -> String? {
+        try stored(account(id, kind))
     }
 
     /// Saves a password. `nil` or an empty string removes it.
@@ -309,21 +313,38 @@ public struct CredentialStore: Sendable {
         try storage.set(data, account: account(id, kind))
     }
 
+    /// Best-effort presence check; returns `false` when the keychain cannot
+    /// answer. Use ``readPassword(for:kind:)`` when that distinction matters.
     public func hasPassword(for id: UUID, kind: Kind = .screenSharing) -> Bool {
         (try? storage.data(account: account(id, kind))) != nil
     }
 
-    public func deleteAll(for id: UUID) {
+    /// Removes both saved passwords for a computer.
+    /// - Throws: If either removal fails. The other removal is still attempted.
+    public func deleteAll(for id: UUID) throws {
+        var firstError: (any Error)?
         for kind in Kind.allCases {
-            try? storage.set(nil, account: account(id, kind))
+            do {
+                try storage.set(nil, account: account(id, kind))
+            } catch {
+                firstError = firstError ?? error
+            }
         }
+        if let firstError { throw firstError }
     }
 
     // MARK: Named secrets
 
     /// A secret that does not belong to a computer, such as an API token.
+    /// Best-effort lookup; use ``readSecret(named:)`` when a storage failure
+    /// must be distinguished from a missing secret.
     public func secret(named name: String) -> String? {
-        stored("secret.\(name)")
+        try? readSecret(named: name)
+    }
+
+    /// Reads a named secret and preserves keychain and decoding failures.
+    public func readSecret(named name: String) throws -> String? {
+        try stored("secret.\(name)")
     }
 
     public func setSecret(_ value: String?, named name: String) throws {
@@ -331,10 +352,25 @@ public struct CredentialStore: Sendable {
         try storage.set(data, account: "secret.\(name)")
     }
 
-    /// Removes every password and secret OpenScreens has stored.
-    public func eraseEverything() {
-        for account in (try? storage.accounts()) ?? [] {
-            try? storage.set(nil, account: account)
+    private func stored(_ account: String) throws -> String? {
+        guard let data = try storage.data(account: account) else { return nil }
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw SecretStorageError(status: errSecDecode)
         }
+        return value
+    }
+
+    /// Removes every password and secret OpenScreens has stored.
+    /// - Throws: If accounts could not be listed or at least one removal failed.
+    public func eraseEverything() throws {
+        var firstError: (any Error)?
+        for account in try storage.accounts() {
+            do {
+                try storage.set(nil, account: account)
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError { throw firstError }
     }
 }

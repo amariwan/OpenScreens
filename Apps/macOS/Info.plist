@@ -41,6 +41,8 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>OpenScreensICloudSyncEnabled</key>
+	<string>$(OPENSCREENS_ICLOUD_SYNC_ENABLED)</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_rfb._tcp</string>

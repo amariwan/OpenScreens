@@ -60,8 +60,9 @@ public struct LibraryView: View {
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive) {
-                model.delete(pendingDeletion)
-                selection.subtract(pendingDeletion)
+                if model.delete(pendingDeletion) {
+                    selection.subtract(pendingDeletion)
+                }
                 pendingDeletion = []
             }
             Button("Cancel", role: .cancel) {
@@ -69,6 +70,14 @@ public struct LibraryView: View {
             }
         } message: {
             Text("Saved passwords for the deleted computers are removed from the keychain too.")
+        }
+        .alert("Couldn't Complete Deletion", isPresented: Binding(
+            get: { model.operationError != nil },
+            set: { if !$0 { model.dismissOperationError() } })
+        ) {
+            Button("OK", role: .cancel) { model.dismissOperationError() }
+        } message: {
+            Text(model.operationError ?? "")
         }
         .environment(\.libraryActions, actions)
         .onOpenURL { url in

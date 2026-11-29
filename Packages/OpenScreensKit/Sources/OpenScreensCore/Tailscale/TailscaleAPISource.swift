@@ -28,16 +28,21 @@ public enum TailscaleCredentials: Hashable, Sendable {
     ///
     /// This reads the keychain, so call it off the main thread.
     public static func saved(in store: CredentialStore) -> TailscaleCredentials? {
-        func secret(_ name: String) -> String? {
-            let value = store.secret(named: name)?
+        try? readSaved(in: store)
+    }
+
+    /// Reads saved credentials and preserves keychain failures.
+    public static func readSaved(in store: CredentialStore) throws -> TailscaleCredentials? {
+        func secret(_ name: String) throws -> String? {
+            let value = try store.readSecret(named: name)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return value.flatMap { $0.isEmpty ? nil : $0 }
         }
-        if let id = secret(SecretName.oauthClientID),
-           let clientSecret = secret(SecretName.oauthClientSecret) {
+        if let id = try secret(SecretName.oauthClientID),
+           let clientSecret = try secret(SecretName.oauthClientSecret) {
             return .oauthClient(id: id, secret: clientSecret)
         }
-        if let token = secret(SecretName.accessToken) {
+        if let token = try secret(SecretName.accessToken) {
             return .accessToken(token)
         }
         return nil

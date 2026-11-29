@@ -134,7 +134,12 @@ public struct FileBrowserView: View {
                 get: { browser?.errorMessage != nil },
                 set: { if !$0 { browser?.errorMessage = nil } })
         ) {
-            Button("OK", role: .cancel) {}
+            if browser?.canRetryRememberingSignIn == true {
+                Button("Retry") { browser?.retryRememberingSignIn() }
+                Button("Not Now", role: .cancel) { browser?.discardRememberingSignIn() }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
         } message: {
             Text(browser?.errorMessage ?? "")
         }

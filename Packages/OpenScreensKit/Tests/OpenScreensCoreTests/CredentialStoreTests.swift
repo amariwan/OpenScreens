@@ -69,7 +69,7 @@ struct CredentialStoreTests {
         try credentials.setPassword("c", for: kept)
         try credentials.setSecret("token", named: "tailscale")
 
-        credentials.deleteAll(for: doomed)
+        try credentials.deleteAll(for: doomed)
 
         #expect(!credentials.hasPassword(for: doomed))
         #expect(!credentials.hasPassword(for: doomed, kind: .ssh))
@@ -77,7 +77,7 @@ struct CredentialStoreTests {
         #expect(credentials.secret(named: "tailscale") == "token")
 
         // Forgetting a computer that has no passwords is not an error.
-        credentials.deleteAll(for: UUID())
+        try credentials.deleteAll(for: UUID())
         #expect(storage.accounts().count == 2)
     }
 
@@ -98,6 +98,30 @@ struct CredentialStoreTests {
         #expect(credentials.password(for: computer) == "password")
     }
 
+    @Test func explicitCredentialReadsPropagateKeychainFailures() {
+        let failure = SecretStorageError(status: -25308)
+        let credentials = CredentialStore(storage: FailingReadSecretStorage(error: failure))
+
+        #expect(throws: failure) {
+            try credentials.readPassword(for: UUID())
+        }
+        #expect(throws: failure) {
+            try credentials.readSecret(named: "tailscale.apiToken")
+        }
+    }
+
+    @Test func credentialRemovalPropagatesKeychainFailures() {
+        let failure = SecretStorageError(status: -25308)
+        let credentials = CredentialStore(storage: FailingReadSecretStorage(error: failure))
+
+        #expect(throws: failure) {
+            try credentials.deleteAll(for: UUID())
+        }
+        #expect(throws: failure) {
+            try credentials.eraseEverything()
+        }
+    }
+
     @Test func erasingEverythingLeavesNothingBehind() throws {
         for _ in 0..<5 {
             let computer = UUID()
@@ -107,7 +131,7 @@ struct CredentialStoreTests {
         try credentials.setSecret("token", named: "tailscale")
         #expect(storage.accounts().count == 11)
 
-        credentials.eraseEverything()
+        try credentials.eraseEverything()
 
         #expect(storage.accounts().isEmpty)
         #expect(credentials.secret(named: "tailscale") == nil)
@@ -145,6 +169,14 @@ struct CredentialStoreTests {
 
         #expect(credentials.password(for: computer) == nil)
     }
+}
+
+private struct FailingReadSecretStorage: SecretStorage {
+    let error: SecretStorageError
+
+    func data(account: String) throws -> Data? { throw error }
+    func set(_ data: Data?, account: String) throws { throw error }
+    func accounts() throws -> [String] { throw error }
 }
 
 @Suite("InMemorySecretStorage")

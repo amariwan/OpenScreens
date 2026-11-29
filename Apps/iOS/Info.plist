@@ -41,6 +41,12 @@
 	<string>public.app-category.utilities</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>OpenScreensAppGroupIdentifier</key>
+	<string>$(OPENSCREENS_APP_GROUP)</string>
+	<key>OpenScreensAppGroupEnabled</key>
+	<string>$(OPENSCREENS_APP_GROUP_ENABLED)</string>
+	<key>OpenScreensICloudSyncEnabled</key>
+	<string>$(OPENSCREENS_ICLOUD_SYNC_ENABLED)</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_rfb._tcp</string>

@@ -7,6 +7,9 @@ public struct SessionView: View {
     @Environment(AppModel.self) private var model
     private let session: RemoteSession
     private let onClose: () -> Void
+    @State private var showsSaveComputerConfirmation = false
+    @State private var showsRememberCredentialsConfirmation = false
+    @State private var didOfferSaveConfirmation = false
 
     public init(session: RemoteSession, onClose: @escaping () -> Void) {
         self.session = session
@@ -64,6 +67,56 @@ public struct SessionView: View {
             if phase == .ended {
                 onClose()
             }
+        }
+        .onChange(of: session.connectedAt, initial: true) { _, connectedAt in
+            guard connectedAt != nil, !didOfferSaveConfirmation,
+                  session.canOfferSaveToLibrary else { return }
+            didOfferSaveConfirmation = true
+            showsSaveComputerConfirmation = true
+        }
+        .confirmationDialog(
+            "Save this computer?",
+            isPresented: $showsSaveComputerConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Save Computer") {
+                session.saveToLibrary()
+                showsRememberCredentialsConfirmation = session.canRememberSuccessfulCredentials
+            }
+            Button("Not Now", role: .cancel) {
+                session.discardSuccessfulCredentials()
+            }
+        } message: {
+            Text("Would you like to save this computer for future connections?")
+        }
+        .confirmationDialog(
+            "Remember credentials?",
+            isPresented: $showsRememberCredentialsConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Remember Credentials") {
+                session.rememberSuccessfulCredentials()
+            }
+            Button("Not Now", role: .cancel) {
+                session.discardSuccessfulCredentials()
+            }
+        } message: {
+            Text("Your credentials will be stored securely in Apple Keychain.")
+        }
+        .alert(
+            "Couldn’t Save Credentials",
+            isPresented: Binding(
+                get: { session.credentialSaveError != nil },
+                set: { if !$0 { session.dismissCredentialSaveError() } })
+        ) {
+            Button("Retry") {
+                session.rememberSuccessfulCredentials()
+            }
+            Button("Not Now", role: .cancel) {
+                session.discardSuccessfulCredentials()
+            }
+        } message: {
+            Text(session.credentialSaveError ?? "")
         }
     }
 }

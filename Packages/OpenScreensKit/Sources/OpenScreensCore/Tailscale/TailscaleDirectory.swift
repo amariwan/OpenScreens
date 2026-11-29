@@ -67,7 +67,7 @@ public final class TailscaleDirectory {
         case api(tailnet: String, credentials: TailscaleCredentials)
     }
 
-    @ObservationIgnored private let select: @MainActor () async -> Selection?
+    @ObservationIgnored private let select: @MainActor () async throws -> Selection?
     @ObservationIgnored private var currentIdentity: Configuration?
     @ObservationIgnored private var hasSelection = false
     @ObservationIgnored private var generation = 0
@@ -90,7 +90,7 @@ public final class TailscaleDirectory {
     ) {
         let sources = SourceCache()
         self.init(select: {
-            let configuration = await TailscaleDirectory.configuration(
+            let configuration = try await TailscaleDirectory.configuration(
                 for: mode(), credentials: credentials)
             return configuration.map {
                 Selection(source: sources.source(for: $0), identity: $0)
@@ -110,7 +110,7 @@ public final class TailscaleDirectory {
 
     /// The one real initializer: `select` is asked before every refresh for
     /// the source to use and what configuration it stands for.
-    init(select: @escaping @MainActor () async -> Selection?) {
+    init(select: @escaping @MainActor () async throws -> Selection?) {
         self.select = select
     }
 
@@ -130,7 +130,15 @@ public final class TailscaleDirectory {
         fetch = nil
         isRefreshing = true
 
-        let selection = await select()
+        let selection: Selection?
+        do {
+            selection = try await select()
+        } catch {
+            guard generation == self.generation else { return }
+            isRefreshing = false
+            state = .failed(Self.message(for: error))
+            return
+        }
         guard generation == self.generation else { return }
 
         guard let selection else {
@@ -266,7 +274,7 @@ public final class TailscaleDirectory {
     static func configuration(
         for mode: TailscaleMode,
         credentials: CredentialStore
-    ) async -> Configuration? {
+    ) async throws -> Configuration? {
         switch mode {
         case .off:
             return nil
@@ -279,12 +287,12 @@ public final class TailscaleDirectory {
             #endif
 
         case .api(let tailnet):
-            return TailscaleCredentials.saved(in: credentials).map {
+            return try TailscaleCredentials.readSaved(in: credentials).map {
                 .api(tailnet: tailnet, credentials: $0)
             }
 
         case .automatic(let tailnet):
-            if let saved = TailscaleCredentials.saved(in: credentials) {
+            if let saved = try TailscaleCredentials.readSaved(in: credentials) {
                 return .api(tailnet: tailnet, credentials: saved)
             }
             #if os(macOS)

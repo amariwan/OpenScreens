@@ -3,7 +3,10 @@ import Foundation
 /// Where OpenScreens keeps its files.
 public enum StorageLocation {
     /// App group shared with the widget and intents on iOS.
-    public static let appGroupID = "group.com.burakgon.openscreens"
+    public static var appGroupID: String {
+        Bundle.main.object(forInfoDictionaryKey: "OpenScreensAppGroupIdentifier") as? String
+            ?? "group.com.burakgon.openscreens"
+    }
 
     /// Environment variable naming a directory to keep all app data in.
     ///
@@ -22,6 +25,12 @@ public enum StorageLocation {
     /// Whether this run is isolated from the user's real data.
     public static var isIsolated: Bool { overrideDirectory != nil }
 
+    #if os(iOS)
+    private static var usesAppGroup: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "OpenScreensAppGroupEnabled") as? String == "YES"
+    }
+    #endif
+
     /// Root directory for the app's data.
     ///
     /// On iOS this is the shared app-group container when the app is signed
@@ -32,7 +41,7 @@ public enum StorageLocation {
             return ensure(overrideDirectory)
         }
         #if os(iOS)
-        if let shared = FileManager.default.containerURL(
+        if usesAppGroup, let shared = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupID) {
             return ensure(shared.appending(path: "OpenScreens", directoryHint: .isDirectory))
         }
@@ -71,7 +80,8 @@ public enum StorageLocation {
             return isolated
         }
         #if os(iOS)
-        if FileManager.default.containerURL(
+        if usesAppGroup,
+           FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupID) != nil,
            let shared = UserDefaults(suiteName: appGroupID) {
             return shared
