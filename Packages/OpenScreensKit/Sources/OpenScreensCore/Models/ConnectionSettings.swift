@@ -41,6 +41,10 @@ public struct ConnectionSettings: Codable, Hashable, Sendable {
     /// Tracking speed of the virtual pointer in trackpad mode.
     public var pointerSpeed: Double
     public var keyboardInput: KeyboardInputMode
+    /// Show the software keyboard when a remote text cursor is clicked.
+    public var smartKeyboard: Bool
+    /// How the remote picture responds to the software keyboard on iOS.
+    public var keyboardAvoidance: KeyboardAvoidanceMode
     /// Send system shortcuts (⌘Tab, ⌘Space, Mission Control…) to the remote
     /// computer while its window is focused.
     public var captureSystemShortcuts: Bool
@@ -80,6 +84,8 @@ public struct ConnectionSettings: Codable, Hashable, Sendable {
         scrollSpeed: Double = 1.0,
         pointerSpeed: Double = 1.0,
         keyboardInput: KeyboardInputMode = .automatic,
+        smartKeyboard: Bool = false,
+        keyboardAvoidance: KeyboardAvoidanceMode = .smartPan,
         captureSystemShortcuts: Bool = true,
         swapCommandAndControl: Bool = true,
         sharedClipboard: Bool = true,
@@ -107,6 +113,8 @@ public struct ConnectionSettings: Codable, Hashable, Sendable {
         self.scrollSpeed = scrollSpeed
         self.pointerSpeed = pointerSpeed
         self.keyboardInput = keyboardInput
+        self.smartKeyboard = smartKeyboard
+        self.keyboardAvoidance = keyboardAvoidance
         self.captureSystemShortcuts = captureSystemShortcuts
         self.swapCommandAndControl = swapCommandAndControl
         self.sharedClipboard = sharedClipboard
@@ -147,6 +155,8 @@ public struct ConnectionSettings: Codable, Hashable, Sendable {
         scrollSpeed = try number(.scrollSpeed, in: 0.1...10, default: d.scrollSpeed)
         pointerSpeed = try number(.pointerSpeed, in: 0.1...10, default: d.pointerSpeed)
         keyboardInput = try c.decodeIfPresent(KeyboardInputMode.self, forKey: .keyboardInput) ?? d.keyboardInput
+        smartKeyboard = try c.decodeIfPresent(Bool.self, forKey: .smartKeyboard) ?? d.smartKeyboard
+        keyboardAvoidance = try c.decodeIfPresent(KeyboardAvoidanceMode.self, forKey: .keyboardAvoidance) ?? d.keyboardAvoidance
         captureSystemShortcuts = try c.decodeIfPresent(Bool.self, forKey: .captureSystemShortcuts) ?? d.captureSystemShortcuts
         swapCommandAndControl = try c.decodeIfPresent(Bool.self, forKey: .swapCommandAndControl) ?? d.swapCommandAndControl
         sharedClipboard = try c.decodeIfPresent(Bool.self, forKey: .sharedClipboard) ?? d.sharedClipboard
@@ -182,6 +192,36 @@ public struct ConnectionSettings: Codable, Hashable, Sendable {
             settings.remoteAudio = false
         }
         return settings
+    }
+}
+
+/// How the remote desktop stays usable around the iOS software keyboard.
+public enum KeyboardAvoidanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case smartPan
+    case dynamicResize
+    case off
+
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .smartPan: "Smart Pan"
+        case .dynamicResize: "Dynamic Resize"
+        case .off: "Off"
+        }
+    }
+
+    public var explanation: String {
+        switch self {
+        case .smartPan: "Move the picture only as far as needed to keep the active remote input visible."
+        case .dynamicResize: "Resize a supported remote display to fit above a docked keyboard."
+        case .off: "Leave the remote picture in place while the keyboard is open."
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = KeyboardAvoidanceMode(rawValue: raw) ?? .smartPan
     }
 }
 
@@ -385,17 +425,20 @@ public enum CursorMode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public enum TouchInputMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Directly touch the remote picture; native contacts are used when negotiated.
+    case touch
     /// The screen is a trackpad: drag to move the pointer, tap to click.
     case trackpad
-    /// Touch the thing you want to click.
-    case touch
+    /// Accept input only from a connected mouse, trackpad or Pencil.
+    case mouse
 
     public var id: Self { self }
 
     public var title: String {
         switch self {
         case .trackpad: "Trackpad"
-        case .touch: "Touch"
+        case .touch: "Touchscreen"
+        case .mouse: "Mouse"
         }
     }
 
@@ -403,6 +446,7 @@ public enum TouchInputMode: String, Codable, CaseIterable, Identifiable, Sendabl
         switch self {
         case .trackpad: "rectangle.and.hand.point.up.left"
         case .touch: "hand.tap"
+        case .mouse: "computermouse"
         }
     }
 

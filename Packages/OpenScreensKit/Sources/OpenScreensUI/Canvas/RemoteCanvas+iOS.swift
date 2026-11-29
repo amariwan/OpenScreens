@@ -19,6 +19,10 @@ public struct RemoteCanvas: UIViewRepresentable {
     }
 
     public func updateUIView(_ view: RemoteCanvasView, context: Context) {}
+
+    public static func dismantleUIView(_ view: RemoteCanvasView, coordinator: ()) {
+        view.dismantle()
+    }
 }
 
 /// Hosts the engine's picture layers and turns touches, Apple Pencil, mouse,
@@ -29,6 +33,10 @@ public struct RemoteCanvas: UIViewRepresentable {
 /// `KeyboardInput+iOS` owns hardware and on-screen keyboards.
 public final class RemoteCanvasView: UIView {
     let session: RemoteSession
+#if DEBUG
+    private let scalingLogger = VNCLogger(category: "DisplayScaling")
+    private var lastScalingDiagnostic: String?
+#endif
 
     /// Standard-mode framebuffer. High Performance video lives in the
     /// engine's own layers, hosted alongside this one.
@@ -45,6 +53,8 @@ public final class RemoteCanvasView: UIView {
 
     /// Where the remote pointer is, in remote pixels.
     var pointerLocation = CGPoint.zero
+    /// Most recent remote pixel touched or pointed at, even for native HID.
+    var keyboardRevealAnchor = CGPoint.zero
     var hasPlacedPointer = false
     var buttons: PointerButtons = []
     /// Whether a mouse, trackpad or Pencil is currently hovering. The system
@@ -52,6 +62,8 @@ public final class RemoteCanvasView: UIView {
     var isHoveringWithPointer = false
 
     var touchState = TouchState()
+    var nativeTouchTracker = NativeTouchTracker()
+    var suppressedPrecisionTouchIdentifiers = Set<ObjectIdentifier>()
     var momentumLink: CADisplayLink?
     var momentum: ScrollMomentum?
     var momentumTimestamp: CFTimeInterval = 0
@@ -63,14 +75,32 @@ public final class RemoteCanvasView: UIView {
     /// Hardware keys that are down and were sent to the remote computer.
     var pressedKeys: Set<UIKeyboardHIDUsage> = []
     var showsSoftwareKeyboard = false
+    var smartKeyboardWasDismissed = false
+    var smartKeyboardOpenedAutomatically = false
+    var smartKeyboardDetectionPending = false
+    var smartKeyboardDetectionTimeout: Task<Void, Never>?
+    var smartKeyboardDetectionGeneration: UInt64 = 0
+    var smartKeyboardDetectionPoint = CGPoint.zero
+    var smartKeyboardDetectionCursorRevision: UInt64 = 0
+    var smartKeyboardDetectionRemoteSize = CGSize.zero
+    var smartKeyboardDetectionStartedAt: UInt64 = 0
+    var smartKeyboardRemoteFrameRevision: UInt64 = 0
+    private var lastSmartKeyboardFrameIdentity: ObjectIdentifier?
+    var smartKeyboardRecentTypingDeadline: TimeInterval = 0
+    var smartKeyboardLastRecognizedContext: SmartKeyboardContext?
+    var smartKeyboardLastRecognizedPoint: CGPoint?
     let emptyInputView = UIView(frame: .zero)
     var keyboardAccessory: UIView?
+    var keyboardAccessoryHost: UIHostingController<KeyboardAccessoryBar>?
+    private var keyboardObstructionFrame = CGRect.null
+    private var viewportBeforeKeyboardPan: Viewport?
+    private var viewportAfterKeyboardPan: Viewport?
+    private var keyboardViewportWasAdjustedManually = false
+
+    private var attachedWindowIdentifier: ObjectIdentifier?
 
     /// Whether a drag of files from another app is over the picture.
     var isReceivingFileDrag = false
-
-    /// Tells the SwiftUI layer when the on-screen keyboard is shown or hidden.
-    var onKeyboardVisibilityChange: ((Bool) -> Void)?
 
     /// Keeps two layouts of the screen from replacing each other without
     /// end. See ``publish(_:)``.
@@ -82,6 +112,7 @@ public final class RemoteCanvasView: UIView {
         backgroundColor = .black
         isMultipleTouchEnabled = true
         clipsToBounds = true
+        keyboardLayoutGuide.followsUndockedKeyboard = true
 
         imageLayer.contentsGravity = .resize
         imageLayer.minificationFilter = .trilinear
@@ -120,24 +151,65 @@ public final class RemoteCanvasView: UIView {
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil {
-            if !isTracking {
-                isTracking = true
-                track(.layout)
-                track(.frame)
-                track(.cursor)
-                track(.focus)
+        guard let window else {
+            if attachedWindowIdentifier != nil || isTracking {
+                resetWindowScopedInput()
             }
-        } else {
-            isTracking = false
-            releaseAllInput()
-            stopMomentum()
-            stopEdgePan()
+            attachedWindowIdentifier = nil
+            return
+        }
+
+        let windowIdentifier = ObjectIdentifier(window)
+        guard attachedWindowIdentifier != windowIdentifier else { return }
+        if attachedWindowIdentifier != nil {
+            resetWindowScopedInput()
+        }
+        attachedWindowIdentifier = windowIdentifier
+
+        guard !isTracking else { return }
+        isTracking = true
+        track(.layout)
+        track(.frame)
+        track(.cursor)
+        track(.focus)
+        track(.input)
+    }
+
+    private func resetWindowScopedInput() {
+        deactivateInput()
+        stopMomentum()
+        stopEdgePan()
+        isTracking = false
+        session.canvasBridge.keyboardInset = 0
+        keyboardAccessory = nil
+        keyboardAccessoryHost = nil
+    }
+
+    fileprivate func dismantle() {
+        if attachedWindowIdentifier != nil || isTracking {
+            resetWindowScopedInput()
+        }
+        NotificationCenter.default.removeObserver(self)
+        session.canvasBridge.detach(self)
+    }
+
+    func deactivateInput() {
+        stopMomentum()
+        stopEdgePan()
+        cancelSmartKeyboardDetection()
+        releaseAllInput()
+        restoreViewportAfterKeyboard()
+        showsSoftwareKeyboard = false
+        keyboardObstructionFrame = .null
+        setKeyboardInset(0, notification: nil)
+        setKeyboardVisibility(false)
+        if isFirstResponder {
+            _ = resignFirstResponder()
         }
     }
 
     private enum Tracked: Sendable {
-        case layout, frame, cursor, focus
+        case layout, frame, cursor, focus, input
     }
 
     /// Re-runs one of the update passes whenever something it read changes.
@@ -149,6 +221,29 @@ public final class RemoteCanvasView: UIView {
             case .frame: applyFrame()
             case .cursor: applyCursor()
             case .focus: applyFocus()
+            case .input:
+                _ = session.settings.touchInput
+                let keyboardAvoidance = session.settings.keyboardAvoidance
+                _ = session.supportsNativeTouchInput
+                _ = session.canvasBridge.hasHardwareKeyboard
+                _ = session.engine.remoteSecureInputActive
+                if !capturesNativeTouches {
+                    cancelNativeContacts()
+                }
+                if !session.settings.smartKeyboard || session.settings.observeOnly
+                    || session.canvasBridge.hasHardwareKeyboard {
+                    cancelSmartKeyboardDetection(reason: "setting-or-hardware-keyboard-changed")
+                    if smartKeyboardOpenedAutomatically {
+                        smartKeyboardOpenedAutomatically = false
+                        setSoftwareKeyboardVisible(false)
+                    }
+                } else if session.engine.remoteSecureInputActive {
+                    cancelSmartKeyboardDetection(reason: "secure-input-active")
+                }
+                if keyboardAvoidance == .off {
+                    restoreViewportAfterKeyboard()
+                }
+                setNeedsLayout()
             }
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -161,8 +256,19 @@ public final class RemoteCanvasView: UIView {
     /// keyboard types into the remote computer without a tap first.
     private func applyFocus() {
         _ = session.focusRequests
-        guard session.isConnected, window != nil, !isFirstResponder else { return }
-        becomeFirstResponder()
+        let hasHardwareKeyboard = session.canvasBridge.hasHardwareKeyboard
+        guard session.isConnected else {
+            deactivateInput()
+            return
+        }
+        guard hasHardwareKeyboard || showsSoftwareKeyboard else {
+            if isFirstResponder {
+                _ = resignFirstResponder()
+            }
+            return
+        }
+        guard !isFirstResponder else { return }
+        _ = claimFocus()
     }
 
     // MARK: - Layout
@@ -170,6 +276,44 @@ public final class RemoteCanvasView: UIView {
     private var displayScale: CGFloat {
         window?.screen.scale ?? traitCollection.displayScale
     }
+
+#if DEBUG
+    private func logScalingGeometry(
+        arrangement: DisplayArrangement,
+        isVideo: Bool,
+        displayScale: CGFloat
+    ) {
+        let viewport = session.viewport
+        let imageDimensions = session.engine.currentImage
+            .map { "\($0.width)x\($0.height)" } ?? "none"
+        let diagnostic = [
+            "boundsPts=\(bounds.size)",
+            "boundsPixels=\(bounds.width * displayScale)x\(bounds.height * displayScale)",
+            "screenScale=\(displayScale)",
+            "framebuffer=\(session.engine.framebufferWidth)x\(session.engine.framebufferHeight)",
+            "framebufferRegion=\(String(describing: session.engine.presentedFramebufferRegion))",
+            "framebufferImage=\(imageDimensions)",
+            "arrangement=\(arrangement.size) frames=\(arrangement.frames)",
+            "viewportSize=\(viewport.viewSize) usable=\(viewport.usableRect)",
+            "viewportBackingScale=\(viewport.backingScale)",
+            "contentSize=\(viewport.contentSize) scaling=\(viewport.scaling.rawValue)",
+            "fitScale=\(viewport.fitScale) baseScale=\(viewport.baseScale) scale=\(viewport.scale)",
+            "magnification=\(viewport.magnification) offset=\(viewport.offset)",
+            "contentRect=\(viewport.contentRect)",
+            "pictureLayerBounds=\(pictureLayer.bounds) pictureLayerPosition=\(pictureLayer.position)",
+            "video=\(isVideo) imageLayerFrame=\(imageLayer.frame) imageContentsScale=\(imageLayer.contentsScale)",
+            "videoLayers=[\(videoLayerGeometry(session.engine.videoBandRenderer.containerLayer)),"
+                + "\(videoLayerGeometry(session.engine.secondaryVideoBandRenderer.containerLayer))]"
+        ].joined(separator: " ")
+        guard diagnostic != lastScalingDiagnostic else { return }
+        lastScalingDiagnostic = diagnostic
+        scalingLogger.debug("[SCALING] \(diagnostic)")
+    }
+
+    private func videoLayerGeometry(_ layer: CALayer) -> String {
+        "frame=\(layer.frame),bounds=\(layer.bounds),contentsScale=\(layer.contentsScale)"
+    }
+#endif
 
     public override func layoutSubviews() {
         super.layoutSubviews()
@@ -196,25 +340,61 @@ public final class RemoteCanvasView: UIView {
         // other is not the one just worked out.
         let layout = session.canvasBridge.chromeLayout ?? chromeLayout()
         let insets = layout.pictureInsets
-        // The desktop is sized for the screen with nothing covering it. A
-        // keyboard or trackpad deck neither resizes the remote desktop,
-        // which would be slow and would rearrange the user's windows, nor
-        // shrinks the picture, which would make it too small to read: the
-        // picture slides up as far as it takes to show where the pointer is.
-        let uncovered = CGSize(
+        let fullSize = CGSize(
             width: max(1, bounds.width - insets.left - insets.right),
             height: max(1, bounds.height - insets.top - insets.bottom))
         if session.viewport.insets != insets {
             session.viewport.insets = insets
         }
-        let cover = max(0, session.canvasBridge.bottomObstruction - insets.bottom)
+        let keyboardVisible = showsSoftwareKeyboard && isActiveKeyboardScene
+        let keyboardFrame = keyboardVisible ? keyboardLayoutGuide.layoutFrame : .null
+        let overlap = bounds.intersection(keyboardFrame)
+        let isDockedKeyboard = keyboardVisible && !overlap.isNull && !overlap.isEmpty
+            && overlap.maxY >= bounds.maxY - 1
+            && overlap.width >= bounds.width - 1
+        let keyboardInset = isDockedKeyboard ? max(0, bounds.maxY - overlap.minY) : 0
+        let floatingObstruction = keyboardVisible && !isDockedKeyboard ? overlap : .null
+        let obstructionChanged = keyboardObstructionFrame != floatingObstruction
+        keyboardObstructionFrame = floatingObstruction
+        if session.canvasBridge.keyboardInset != keyboardInset {
+            session.canvasBridge.keyboardInset = keyboardInset
+        }
+
+        let avoidance = session.settings.keyboardAvoidance
+        let keyboardAvoidanceActive = keyboardVisible && avoidance != .off
+        let usesDynamicResize = avoidance == .dynamicResize
+            && isDockedKeyboard
+            && session.supportsKeyboardDisplayResize
+        let automaticCover = avoidance == .off
+            ? session.canvasBridge.deckInset
+            : max(keyboardInset, session.canvasBridge.deckInset)
+        let cover = max(0, automaticCover - insets.bottom)
         if session.viewport.bottomCover != cover {
+            if cover > 0, keyboardAvoidanceActive, viewportBeforeKeyboardPan == nil {
+                viewportBeforeKeyboardPan = session.viewport
+            }
             session.viewport.bottomCover = cover
-            if cover > 0, hasPlacedPointer {
-                session.viewport.reveal(pointerLocation, margin: 36)
+            if cover > 0, hasPlacedPointer, !keyboardViewportWasAdjustedManually {
+                session.viewport.reveal(keyboardRevealAnchor, margin: 36)
+                if keyboardAvoidanceActive {
+                    viewportAfterKeyboardPan = session.viewport
+                }
             }
         }
-        session.viewDidResize(to: uncovered, displayScale: scale)
+        if obstructionChanged, !floatingObstruction.isNull, hasPlacedPointer,
+           avoidance != .off, !usesDynamicResize, !keyboardViewportWasAdjustedManually {
+            if viewportBeforeKeyboardPan == nil {
+                viewportBeforeKeyboardPan = session.viewport
+            }
+            session.viewport.reveal(keyboardRevealAnchor, from: floatingObstruction, margin: 12)
+            viewportAfterKeyboardPan = session.viewport
+        }
+
+        let resizeForKeyboard = usesDynamicResize ? max(0, keyboardInset - insets.bottom) : 0
+        let viewportSize = CGSize(
+            width: fullSize.width,
+            height: max(1, fullSize.height - resizeForKeyboard))
+        session.viewDidResize(to: viewportSize, displayScale: scale)
     }
 
     /// Gives the interface around the canvas a new layout of the screen,
@@ -267,6 +447,7 @@ public final class RemoteCanvasView: UIView {
         if pictureSize.width > 0 {
             if !hasPlacedPointer {
                 pointerLocation = CGPoint(x: pictureSize.width / 2, y: pictureSize.height / 2)
+                keyboardRevealAnchor = pointerLocation
                 hasPlacedPointer = true
             } else {
                 // The picture can change shape under the pointer, when the
@@ -274,14 +455,22 @@ public final class RemoteCanvasView: UIView {
                 pointerLocation = CGPoint(
                     x: min(max(0, pointerLocation.x), max(0, pictureSize.width - 1)),
                     y: min(max(0, pointerLocation.y), max(0, pictureSize.height - 1)))
+                keyboardRevealAnchor = CGPoint(
+                    x: min(max(0, keyboardRevealAnchor.x), max(0, pictureSize.width - 1)),
+                    y: min(max(0, keyboardRevealAnchor.y), max(0, pictureSize.height - 1)))
             }
         }
         if isANewPicture, session.viewport.bottomCover > 0 {
             // A picture of another size, with part of the view covered:
             // where the last one had been slid to means nothing for this
             // one. From its top, then as far as it takes to show the pointer.
-            session.viewport.pan(by: CGSize(width: 0, height: bounds.height * 100))
-            session.viewport.reveal(pointerLocation, margin: 36)
+            let isKeyboardResize = showsSoftwareKeyboard
+                && session.settings.keyboardAvoidance == .dynamicResize
+                && session.supportsKeyboardDisplayResize
+            if !isKeyboardResize {
+                session.viewport.pan(by: CGSize(width: 0, height: bounds.height * 100))
+            }
+            session.viewport.reveal(keyboardRevealAnchor, margin: 36)
         }
         let content = session.viewport.contentRect
         let area = session.viewport.usableRect
@@ -321,6 +510,12 @@ public final class RemoteCanvasView: UIView {
                 primary.setViewBounds(content)
             }
         }
+#if DEBUG
+        logScalingGeometry(
+            arrangement: arrangement,
+            isVideo: isVideo,
+            displayScale: scale)
+#endif
         CATransaction.commit()
         positionCursor()
     }
@@ -333,6 +528,11 @@ public final class RemoteCanvasView: UIView {
             }
             return
         }
+        let frameIdentity = ObjectIdentifier(image)
+        if frameIdentity != lastSmartKeyboardFrameIdentity {
+            lastSmartKeyboardFrameIdentity = frameIdentity
+            smartKeyboardRemoteFrameRevision &+= 1
+        }
         var presented = image
         if let region = engine.presentedFramebufferRegion {
             let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -342,6 +542,7 @@ public final class RemoteCanvasView: UIView {
             }
         }
         imageLayer.contents = presented
+        checkSmartKeyboardAfterRemoteUpdate()
     }
 
     // MARK: - Pointer drawing
@@ -353,6 +554,7 @@ public final class RemoteCanvasView: UIView {
     private var drawsCursor: Bool {
         guard session.isConnected, !session.settings.observeOnly,
               session.engine.activeCursorRendering == .client,
+              !nativeTouchTracker.hasActiveContacts,
               session.engine.remoteCursorPresence != .hidden else { return false }
         // In touch mode the finger is the pointer; drawing one as well only
         // helps when something is hovering or a relative mode is in use.
@@ -363,6 +565,7 @@ public final class RemoteCanvasView: UIView {
 
     private func applyCursor() {
         let engine = session.engine
+        checkSmartKeyboardAfterRemoteUpdate()
         _ = session.viewport.scale
         _ = session.settings.touchInput
         _ = session.canvasBridge.isDeckVisible
@@ -445,34 +648,122 @@ public final class RemoteCanvasView: UIView {
             object: nil)
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(keyboardWillShow(_:)),
+            name: UIResponder.keyboardWillShowNotification,
+            object: nil)
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(keyboardWillHide(_:)),
             name: UIResponder.keyboardWillHideNotification,
             object: nil)
     }
 
+    @objc private func keyboardWillShow(_ notification: Notification) {
+        guard isActiveKeyboardScene, showsSoftwareKeyboard else { return }
+        keyboardViewportWasAdjustedManually = false
+        setKeyboardVisibility(true)
+        setKeyboardInset(session.canvasBridge.keyboardInset, notification: notification)
+    }
+
     @objc private func keyboardFrameWillChange(_ notification: Notification) {
-        guard let window,
+        guard isActiveKeyboardScene,
+              (showsSoftwareKeyboard || session.canvasBridge.isKeyboardVisible),
+              let window,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-        // The frame is in screen coordinates; a floating or undocked keyboard
-        // does not reach the bottom edge and should not push the picture.
-        let local = convert(frame, from: window.screen.coordinateSpace)
-        let isDocked = local.maxY >= bounds.maxY - 1 && local.width >= bounds.width - 1
-        let covered = isDocked ? max(0, bounds.maxY - local.minY) : 0
-        setKeyboardInset(covered, notification: notification)
+        let screen = (notification.object as? UIScreen) ?? window.screen
+        guard screen === window.screen else {
+            return
+        }
+        // Validate the screen-space end frame here. The view's keyboard layout
+        // guide below remains the source of local obstruction geometry.
+        guard !frame.isNull, !frame.isInfinite,
+              frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite else {
+            return
+        }
+        let local = screen.coordinateSpace.convert(frame, to: self)
+        guard !local.isNull, !local.isInfinite,
+              local.origin.x.isFinite, local.origin.y.isFinite,
+              local.width.isFinite, local.height.isFinite else {
+            return
+        }
+        // UIKeyboardLayoutGuide includes the accessory and tracks an undocked
+        // keyboard in this view's own coordinate space.
+        setKeyboardInset(session.canvasBridge.keyboardInset, notification: notification)
     }
 
     @objc private func keyboardWillHide(_ notification: Notification) {
+        guard isActiveKeyboardScene,
+              showsSoftwareKeyboard || session.canvasBridge.isKeyboardVisible else { return }
+        smartKeyboardWasDismissed = true
+        smartKeyboardOpenedAutomatically = false
+        cancelSmartKeyboardDetection(reason: "keyboard-dismissal-gesture")
+        restoreViewportAfterKeyboard()
+        keyboardViewportWasAdjustedManually = false
+        showsSoftwareKeyboard = false
         setKeyboardInset(0, notification: notification)
+        setKeyboardVisibility(false)
+#if DEBUG
+        SmartKeyboardVisualContext.logger.debug(
+            "keyboard lifecycle interaction=\(smartKeyboardDetectionGeneration) "
+                + "state=hidden source=system-dismissal")
+#endif
     }
 
-    private func setKeyboardInset(_ inset: CGFloat, notification: Notification) {
-        guard session.canvasBridge.keyboardInset != inset else { return }
-        let duration = notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-        session.canvasBridge.keyboardInset = inset
-        UIView.animate(withDuration: duration) {
+    private var isActiveKeyboardScene: Bool {
+        guard let window else { return false }
+        return window.isKeyWindow && window.windowScene?.activationState == .foregroundActive
+    }
+
+    func setKeyboardVisibility(_ visible: Bool) {
+        guard session.canvasBridge.isKeyboardVisible != visible else { return }
+        session.canvasBridge.isKeyboardVisible = visible
+    }
+
+    func presentSmartKeyboardAutomatically() {
+        guard !smartKeyboardWasDismissed,
+              !session.canvasBridge.hasHardwareKeyboard,
+              !showsSoftwareKeyboard else { return }
+        keyboardRevealAnchor = smartKeyboardDetectionPoint
+        setSoftwareKeyboardVisible(true)
+        smartKeyboardOpenedAutomatically = showsSoftwareKeyboard
+    }
+
+    func setKeyboardInset(_ inset: CGFloat, notification: Notification?) {
+        guard notification != nil || session.canvasBridge.keyboardInset != inset else { return }
+        let duration = notification?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        let curve = notification?.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int
+            ?? UIView.AnimationCurve.easeInOut.rawValue
+        let options = UIView.AnimationOptions(rawValue: UInt(curve << 16))
+            .union([.beginFromCurrentState, .allowUserInteraction])
+        if notification == nil {
+            session.canvasBridge.keyboardInset = inset
+        }
+        UIView.animate(withDuration: duration, delay: 0, options: options) {
+            self.setNeedsLayout()
             self.updateViewportGeometry()
             self.layoutIfNeeded()
         }
+    }
+
+    private func restoreViewportAfterKeyboard() {
+        defer {
+            viewportBeforeKeyboardPan = nil
+            viewportAfterKeyboardPan = nil
+        }
+        guard let before = viewportBeforeKeyboardPan,
+              let after = viewportAfterKeyboardPan,
+              session.viewport.viewSize == after.viewSize,
+              session.viewport.contentSize == after.contentSize,
+              session.viewport.scaling == after.scaling,
+              session.viewport.magnification == after.magnification,
+              session.viewport.offset == after.offset else { return }
+        session.viewport = before
+    }
+
+    func noteManualViewportAdjustment() {
+        guard showsSoftwareKeyboard else { return }
+        keyboardViewportWasAdjustedManually = true
     }
 
     // MARK: - Foldables
@@ -536,16 +827,34 @@ public final class CanvasBridge {
         self.canvas = canvas
     }
 
+    func detach(_ canvas: RemoteCanvasView) {
+        guard self.canvas === canvas else { return }
+        self.canvas = nil
+    }
+
+    /// Ends remote input before the app backgrounds or changes input modes.
+    public func releaseAllInput() {
+        canvas?.releaseAllInput()
+    }
+
+    public func deactivateInput() {
+        canvas?.deactivateInput()
+    }
+
     public func showKeyboard() {
-        canvas?.setSoftwareKeyboardVisible(true)
+        canvas?.setSoftwareKeyboardVisible(true, manual: true)
     }
 
     public func hideKeyboard() {
-        canvas?.setSoftwareKeyboardVisible(false)
+        canvas?.setSoftwareKeyboardVisible(false, manual: true)
     }
 
     public func toggleKeyboard() {
-        canvas?.setSoftwareKeyboardVisible(!isKeyboardVisible)
+        canvas?.setSoftwareKeyboardVisible(!isKeyboardVisible, manual: true)
+    }
+
+    func showKeyboardAutomatically() {
+        canvas?.presentSmartKeyboardAutomatically()
     }
 
     /// Moves the pointer by a finger movement made on the trackpad deck.

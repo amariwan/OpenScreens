@@ -268,6 +268,33 @@ public struct Viewport: Equatable, Sendable {
         return offset != before
     }
 
+    /// Moves a remote pixel clear of a floating obstruction with the least
+    /// possible pan. The keyboard can sit over any part of the canvas, so a
+    /// bottom inset would move the picture farther than necessary.
+    @discardableResult
+    public mutating func reveal(_ remotePoint: CGPoint, from obstruction: CGRect, margin: CGFloat = 0) -> Bool {
+        guard isReady, !obstruction.isNull, !obstruction.isEmpty else { return false }
+        let point = viewPoint(for: remotePoint)
+        let protected = obstruction.insetBy(dx: -margin, dy: -margin)
+        guard protected.contains(point) else { return false }
+        let clearance = 1 / max(1, backingScale)
+
+        let candidates = [
+            CGSize(width: protected.minX - point.x - clearance, height: 0),
+            CGSize(width: protected.maxX - point.x + clearance, height: 0),
+            CGSize(width: 0, height: protected.minY - point.y - clearance),
+            CGSize(width: 0, height: protected.maxY - point.y + clearance),
+        ]
+        let before = offset
+        for delta in candidates.sorted(by: { hypot($0.width, $0.height) < hypot($1.width, $1.height) }) {
+            offset = before
+            pan(by: delta)
+            if offset != before && !protected.contains(viewPoint(for: remotePoint)) { return true }
+        }
+        offset = before
+        return false
+    }
+
     /// Keeps the picture from being dragged away from the view: an axis that
     /// fits is centred, and one that does not can only pan as far as its edges.
     ///

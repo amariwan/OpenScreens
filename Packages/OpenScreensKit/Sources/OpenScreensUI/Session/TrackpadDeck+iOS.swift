@@ -72,9 +72,13 @@ struct TrackpadDeck: View {
 private struct DeckButton: View {
     let title: String
     let action: () -> Void
+    @State private var feedbackCount = 0
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            feedbackCount += 1
+            action()
+        } label: {
             Text(title)
                 .font(.callout.weight(.medium))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -82,7 +86,7 @@ private struct DeckButton: View {
         }
         .buttonStyle(.plain)
         .background(.quaternary, in: .rect(cornerRadius: 14, style: .continuous))
-        .sensoryFeedback(.impact(weight: .light), trigger: UUID())
+        .sensoryFeedback(.impact(weight: .light), trigger: feedbackCount)
     }
 }
 

@@ -8,11 +8,12 @@ import UIKit
 /// can be seen on, and the controls out of its way.
 struct SessionScreen: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     let session: RemoteSession
     let onClose: () -> Void
 
     @State private var showsCurtainPrompt = false
-    @State private var showsSettings = false
+    @State private var presentedSheet: PresentedSheet?
     @State private var showsCloseConfirmation = false
     /// Whether the trackpad deck is out. Nil leaves it to how the device is
     /// being held.
@@ -20,6 +21,17 @@ struct SessionScreen: View {
     @State private var hardwareKeyboard = HardwareKeyboardMonitor()
 
     private var bridge: CanvasBridge { session.canvasBridge }
+
+    private enum PresentedSheet: Identifiable {
+        case settings
+
+        var id: String {
+            switch self {
+            case .settings:
+                "settings"
+            }
+        }
+    }
 
     private static var initialDeckChoice: Bool? {
         #if DEBUG
@@ -66,7 +78,7 @@ struct SessionScreen: View {
                         showsHardwareKeyboardHint: hardwareKeyboard.isAttached,
                         onToggleDeck: { deckChoice = !deckVisible },
                         onCurtain: toggleCurtain,
-                        onSettings: { showsSettings = true },
+                        onSettings: { presentedSheet = .settings },
                         onClose: requestClose)
                         .ignoresSafeArea()
                 }
@@ -89,8 +101,11 @@ struct SessionScreen: View {
             }
         }
         .curtainPrompt(for: session, isPresented: $showsCurtainPrompt)
-        .sheet(isPresented: $showsSettings) {
-            SessionSettingsSheet(session: session)
+        .sheet(item: $presentedSheet) { sheet in
+            switch sheet {
+            case .settings:
+                SessionSettingsSheet(session: session)
+            }
         }
         .confirmationDialog(
             "Disconnect from \(session.computer.displayName)?",
@@ -102,6 +117,17 @@ struct SessionScreen: View {
         }
         .onChange(of: session.isConnected, initial: true) { _, connected in
             UIApplication.shared.isIdleTimerDisabled = connected && model.settings.keepsDisplayAwake
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active {
+                if session.engine.suspendsDisplayPresentation {
+                    session.engine.reconcileDisplayPresentation()
+                }
+                session.requestKeyboardFocus()
+            } else {
+                session.engine.suspendsDisplayPresentation = true
+                bridge.deactivateInput()
+            }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -377,14 +403,26 @@ struct SessionControls: View {
             }
         }
 
-        ToolbarButton(
-            session.settings.touchInput == .trackpad ? "Trackpad Mode" : "Touch Mode",
-            systemName: session.settings.touchInput.symbolName
-        ) {
-            session.update {
-                $0.touchInput = $0.touchInput == .trackpad ? .touch : .trackpad
+        Menu {
+            Section {
+                Text(inputModeLabel)
+            }
+            ForEach(TouchInputMode.allCases) { mode in
+                Button {
+                    session.update { $0.touchInput = mode }
+                } label: {
+                    Label(modeMenuTitle(for: mode), systemImage: mode.symbolName)
+                }
+            }
+        } label: {
+            VStack(spacing: 2) {
+                ToolbarIcon(systemName: session.settings.touchInput.symbolName)
+                Text(inputModeDisplayTitle)
+                    .font(.caption2)
+                    .lineLimit(1)
             }
         }
+        .accessibilityLabel(inputModeLabel)
         .sensoryFeedback(.selection, trigger: session.settings.touchInput)
 
         ToolbarButton("Trackpad Deck", systemName: "rectangle.bottomhalf.inset.filled", isActive: deckIsOut) {
@@ -463,6 +501,32 @@ struct SessionControls: View {
         .accessibilityLabel("More")
 
         ToolbarButton("Disconnect", systemName: "xmark", tint: .red, action: onClose)
+    }
+
+    private var inputModeLabel: String {
+        switch session.settings.touchInput {
+        case .trackpad: "Trackpad Mode"
+        case .mouse: "Mouse Mode"
+        case .touch:
+            session.supportsNativeTouchInput
+                ? "Native Touchscreen Mode"
+                : "Touch Gestures Mode (emulated)"
+        }
+    }
+
+    private var inputModeDisplayTitle: String {
+        switch session.settings.touchInput {
+        case .trackpad: "Trackpad"
+        case .mouse: "Mouse"
+        case .touch: session.supportsNativeTouchInput ? "Native Touch" : "Touch (emulated)"
+        }
+    }
+
+    private func modeMenuTitle(for mode: TouchInputMode) -> String {
+        guard mode == .touch else { return mode.title }
+        return session.supportsNativeTouchInput
+            ? "Native Touchscreen"
+            : "Touch Gestures (emulated)"
     }
 
     private static func writeScreenshot(of session: RemoteSession, scale: CGFloat) -> URL? {

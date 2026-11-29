@@ -24,28 +24,78 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
         showsSoftwareKeyboard ? keyboardAccessory : nil
     }
 
-    func claimFocus() {
-        if !isFirstResponder {
-            becomeFirstResponder()
-        }
+    @discardableResult
+    func claimFocus() -> Bool {
+        guard let window,
+              window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive else { return false }
+        return isFirstResponder || becomeFirstResponder()
     }
 
-    func setSoftwareKeyboardVisible(_ visible: Bool) {
+    func setSoftwareKeyboardVisible(_ visible: Bool, manual: Bool = false) {
         guard visible != showsSoftwareKeyboard else { return }
+        if manual {
+            smartKeyboardWasDismissed = !visible
+            smartKeyboardOpenedAutomatically = false
+            cancelSmartKeyboardDetection(reason: visible ? "manual-open" : "manual-dismissal")
+        }
+        let wasFirstResponder = isFirstResponder
+        if visible, !canPresentKeyboard {
+#if DEBUG
+            SmartKeyboardVisualContext.logger.debug(
+                "keyboard presentation rejected interaction=\(smartKeyboardDetectionGeneration) "
+                    + "reason=foreground-key-window-required")
+#endif
+            return
+        }
+
         showsSoftwareKeyboard = visible
         if visible, keyboardAccessory == nil {
             keyboardAccessory = makeKeyboardAccessory()
         }
-        claimFocus()
-        reloadInputViews()
-        session.canvasBridge.isKeyboardVisible = visible
-        onKeyboardVisibilityChange?(visible)
+        if wasFirstResponder {
+            if visible || session.canvasBridge.hasHardwareKeyboard {
+                reloadInputViews()
+            } else {
+                _ = resignFirstResponder()
+            }
+        } else if visible {
+            // Configure the real keyboard before taking focus so UIKit only
+            // has to present one input controller.
+            guard claimFocus() else {
+                showsSoftwareKeyboard = false
+#if DEBUG
+                SmartKeyboardVisualContext.logger.debug(
+                    "keyboard presentation rejected interaction=\(smartKeyboardDetectionGeneration) "
+                        + "reason=first-responder-claim-failed")
+#endif
+                return
+            }
+        }
+        if !visible {
+            setKeyboardInset(0, notification: nil)
+        }
+        setKeyboardVisibility(visible)
+#if DEBUG
+        SmartKeyboardVisualContext.logger.debug(
+            "keyboard lifecycle interaction=\(smartKeyboardDetectionGeneration) "
+                + "state=\(visible ? "shown" : "hidden") "
+                + "source=\(manual ? "manual" : "automatic")")
+#endif
+    }
+
+    private var canPresentKeyboard: Bool {
+        guard let window else { return false }
+        return window.isKeyWindow && window.windowScene?.activationState == .foregroundActive
     }
 
     private func makeKeyboardAccessory() -> UIView {
         let host = UIHostingController(rootView: KeyboardAccessoryBar(session: session, bridge: session.canvasBridge))
         host.view.backgroundColor = .clear
         host.sizingOptions = .intrinsicContentSize
+        // The accessory is a UIView, but its SwiftUI content still depends
+        // on the hosting controller's lifetime and rendering environment.
+        keyboardAccessoryHost = host
         let container = UIInputView(
             frame: CGRect(x: 0, y: 0, width: 320, height: KeyboardAccessoryBar.height),
             inputViewStyle: .keyboard)
@@ -69,6 +119,7 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
 
     public func insertText(_ text: String) {
         guard session.canSendInput else { return }
+        noteSmartKeyboardTypingActivity()
         // Modifiers latched from the key bar wrap the next character, which
         // is what turns "c" into ⌘C.
         session.type(text)
@@ -76,7 +127,12 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
 
     public func deleteBackward() {
         guard session.canSendInput else { return }
+        noteSmartKeyboardTypingActivity()
         session.tap(.special(.delete))
+    }
+
+    func noteSmartKeyboardTypingActivity() {
+        smartKeyboardRecentTypingDeadline = ProcessInfo.processInfo.systemUptime + 5
     }
 
     // Remote text fields have their own ideas about correction and

@@ -1,6 +1,8 @@
 #if os(iOS)
+import CoreGraphics
 import OpenScreensCore
 import QuartzCore
+import RFBRendering
 import RFBProtocol
 import UIKit
 import rootshellVNC
@@ -48,6 +50,10 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
 
     private var isTrackpadMode: Bool {
         session.settings.touchInput == .trackpad
+    }
+
+    var capturesNativeTouches: Bool {
+        session.settings.touchInput == .touch && session.supportsNativeTouchInput
     }
 
     private static let directTouch = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -135,6 +141,15 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         }
     }
 
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        guard touch.type == .direct else { return true }
+        if session.settings.touchInput == .mouse { return false }
+        return !capturesNativeTouches
+    }
+
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard session.isConnected else { return false }
         if let tap = gestureRecognizer as? UITapGestureRecognizer, tap.view === self {
@@ -217,6 +232,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         pointerLocation = CGPoint(
             x: min(max(0, remote.x), max(0, size.width - 1)),
             y: min(max(0, remote.y), max(0, size.height - 1)))
+        keyboardRevealAnchor = pointerLocation
         hasPlacedPointer = true
         positionCursor()
         if send {
@@ -252,6 +268,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         stopMomentum()
         if isTrackpadMode {
             session.click(.left, at: pointerLocation)
+            waitForSmartKeyboardFocusUpdate(at: pointerLocation)
             return
         }
         guard var remote = remotePoint(at: viewPoint) else { return }
@@ -267,6 +284,348 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         touchState.lastTapRemotePoint = remote
         setPointer(remote, send: false)
         session.click(.left, at: remote)
+        waitForSmartKeyboardFocusUpdate(at: remote)
+    }
+
+    /// Cursor shape is useful corroborating metadata, but Apple Screen Sharing
+    /// does not send a remote text-focus event.
+    private func updateSmartKeyboard() {
+        guard canRunSmartKeyboardDetection else {
+            cancelSmartKeyboardDetection(reason: "activation-no-longer-eligible")
+            return
+        }
+        guard !session.engine.remoteSecureInputActive else {
+            cancelSmartKeyboardDetection(reason: "secure-input-active")
+            return
+        }
+        guard smartKeyboardDetectionPending else { return }
+        guard session.engine.remoteCursorRevision != smartKeyboardDetectionCursorRevision else { return }
+
+        let cursor = session.engine.remoteCursor
+        let isTextCursor = session.engine.remoteCursorPresence == .described
+            && cursor.map { isTextCursorShape($0) } == true
+
+        if isTextCursor {
+            logSmartKeyboardDecision(
+                id: smartKeyboardDetectionGeneration,
+                stage: .native,
+                intent: .activate,
+                context: .unknown,
+                reason: "described-text-cursor-after-intentional-tap",
+                modelAvailability: "not-needed",
+                durationMilliseconds: (DispatchTime.now().uptimeNanoseconds
+                    &- smartKeyboardDetectionStartedAt) / 1_000_000)
+            finishSmartKeyboardDetection(showKeyboard: true)
+        }
+    }
+
+    /// Uses the actual cursor silhouette as a native hint. Dimensions alone
+    /// also match resize cursors, so require a narrow stem and visible caps.
+    private func isTextCursorShape(_ cursor: RemoteCursor) -> Bool {
+        let width = cursor.width
+        let height = cursor.height
+        guard (3...24).contains(width), (18...48).contains(height),
+              CGFloat(height) / CGFloat(width) >= 1.5 else { return false }
+
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(
+                data: bytes.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(cursor.image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard rendered else { return false }
+
+        var rowWidths = [Int](repeating: 0, count: height)
+        for y in 0..<height {
+            var firstVisible: Int?
+            var lastVisible = 0
+            for x in 0..<width where pixels[(y * width + x) * 4 + 3] >= 128 {
+                firstVisible = firstVisible ?? x
+                lastVisible = x
+            }
+            if let firstVisible {
+                rowWidths[y] = lastVisible - firstVisible + 1
+            }
+        }
+
+        let stemLimit = max(3, width / 3)
+        let stemRows = rowWidths[(height / 4)..<(height * 3 / 4)]
+        let hasNarrowStem = stemRows.filter { $0 > 0 && $0 <= stemLimit }.count
+            >= stemRows.count * 3 / 4
+        let capWidth = max(3, width * 2 / 3)
+        let capRows = max(2, height / 12)
+        let topCapWidths = rowWidths.prefix(capRows).filter { $0 >= capWidth }
+        let bottomCapWidths = rowWidths.suffix(capRows).filter { $0 >= capWidth }
+        let hasTopCap = hasFlatCap(topCapWidths)
+        let hasBottomCap = hasFlatCap(bottomCapWidths)
+        return hasNarrowStem && hasTopCap && hasBottomCap
+    }
+
+    private func hasFlatCap(_ widths: [Int]) -> Bool {
+        guard widths.count >= 2, let narrowest = widths.min(), let widest = widths.max() else {
+            return false
+        }
+        return widest - narrowest <= 1
+    }
+
+    func waitForSmartKeyboardFocusUpdate(at remotePoint: CGPoint) {
+        guard isSmartKeyboardEnabledForInput else {
+            cancelSmartKeyboardDetection(reason: "preference-or-input-unavailable")
+            return
+        }
+        guard !smartKeyboardWasDismissed else {
+            logSmartKeyboardDecision(
+                id: smartKeyboardDetectionGeneration,
+                stage: .native,
+                intent: .reject,
+                context: .unknown,
+                reason: "manual-dismissal-respected",
+                modelAvailability: "not-checked",
+                durationMilliseconds: 0)
+            cancelSmartKeyboardDetection(reason: "manual-dismissal-still-active")
+            return
+        }
+        guard !session.engine.remoteSecureInputActive else {
+            cancelSmartKeyboardDetection(reason: "secure-input-active")
+            return
+        }
+        guard window?.isKeyWindow == true,
+              window?.windowScene?.activationState == .foregroundActive else {
+            logSmartKeyboardDecision(
+                id: smartKeyboardDetectionGeneration,
+                stage: .native,
+                intent: .reject,
+                context: .unknown,
+                reason: "foreground-key-window-required",
+                modelAvailability: "not-checked",
+                durationMilliseconds: 0)
+            cancelSmartKeyboardDetection(reason: "foreground-key-window-required")
+            return
+        }
+        guard !showsSoftwareKeyboard else {
+            cancelSmartKeyboardDetection(reason: "keyboard-already-visible")
+            return
+        }
+        cancelSmartKeyboardDetection(reason: "new-interaction")
+        smartKeyboardDetectionGeneration &+= 1
+        let generation = smartKeyboardDetectionGeneration
+        smartKeyboardDetectionPending = true
+        smartKeyboardDetectionPoint = remotePoint
+        smartKeyboardDetectionCursorRevision = session.engine.remoteCursorRevision
+        smartKeyboardDetectionRemoteSize = session.remoteSize
+        smartKeyboardDetectionStartedAt = DispatchTime.now().uptimeNanoseconds
+        let initialLocalSnapshot = session.screenshot().flatMap {
+            SmartKeyboardVisualContext.localSnapshot(
+                of: $0,
+                point: remotePoint,
+                remoteSize: session.remoteSize)
+        }
+        logSmartKeyboardInteraction(id: generation)
+        smartKeyboardDetectionTimeout = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+            } catch {
+                return
+            }
+            guard self.isCurrentSmartKeyboardInteraction(generation) else {
+                self.logStaleSmartKeyboardResult(id: generation, reason: "superseded-before-analysis")
+                return
+            }
+            guard self.session.remoteSize == self.smartKeyboardDetectionRemoteSize else {
+                self.cancelSmartKeyboardDetection(reason: "display-geometry-changed")
+                return
+            }
+            guard !self.session.engine.remoteSecureInputActive else {
+                self.cancelSmartKeyboardDetection(reason: "secure-input-active")
+                return
+            }
+            guard let frame = self.session.screenshot().flatMap({ image
+                -> (ObjectIdentifier, SmartKeyboardFrameSnapshot)? in
+                guard let snapshot = SmartKeyboardVisualContext.frameSnapshot(
+                    of: image,
+                    point: self.smartKeyboardDetectionPoint,
+                    remoteSize: self.smartKeyboardDetectionRemoteSize) else { return nil }
+                return (ObjectIdentifier(image), snapshot)
+            }) else {
+                self.logSmartKeyboardDecision(
+                    id: generation, stage: .vision, intent: .uncertain, context: .unknown,
+                    reason: "frame-unavailable", modelAvailability: "not-checked",
+                    durationMilliseconds: 0)
+                self.finishSmartKeyboardDetection(showKeyboard: false)
+                return
+            }
+            let (frameIdentity, frameSnapshot) = frame
+            let interaction = SmartKeyboardInteraction(
+                point: self.smartKeyboardDetectionPoint,
+                remoteSize: self.smartKeyboardDetectionRemoteSize,
+                cursorChangedAfterTap: self.session.engine.remoteCursorRevision
+                    != self.smartKeyboardDetectionCursorRevision,
+                hasDescribedCursor: self.session.engine.remoteCursorPresence == .described,
+                recentTypingActivity: ProcessInfo.processInfo.systemUptime
+                    <= self.smartKeyboardRecentTypingDeadline,
+                previouslyRecognizedContext: self.previousSmartKeyboardContext(
+                    near: self.smartKeyboardDetectionPoint),
+                secureInputActive: self.session.engine.remoteSecureInputActive)
+            let analyzedFrameRevision = self.smartKeyboardRemoteFrameRevision
+            var result = await SmartKeyboardVisualContext.detect(
+                before: initialLocalSnapshot,
+                after: frameSnapshot,
+                interaction: interaction,
+                mayRunModel: { [weak self] in
+                    guard let self else { return false }
+                    return self.isCurrentSmartKeyboardInteraction(generation)
+                        && !self.session.engine.remoteSecureInputActive
+                })
+            guard self.isCurrentSmartKeyboardInteraction(generation) else {
+                self.logStaleSmartKeyboardResult(id: generation, reason: "generation-changed-after-analysis")
+                return
+            }
+            if result.intent != .activate,
+               self.smartKeyboardRemoteFrameRevision != analyzedFrameRevision,
+               !self.session.engine.remoteSecureInputActive,
+               let updatedImage = self.session.screenshot(),
+               ObjectIdentifier(updatedImage) != frameIdentity,
+               let updatedFrameSnapshot = SmartKeyboardVisualContext.frameSnapshot(
+                of: updatedImage,
+                point: interaction.point,
+                remoteSize: interaction.remoteSize) {
+                let updatedResult = await SmartKeyboardVisualContext.detect(
+                    before: initialLocalSnapshot,
+                    after: updatedFrameSnapshot,
+                    interaction: interaction,
+                    mayRunModel: { false })
+                guard self.isCurrentSmartKeyboardInteraction(generation) else {
+                    self.logStaleSmartKeyboardResult(
+                        id: generation,
+                        reason: "generation-changed-after-visual-reevaluation")
+                    return
+                }
+                if !self.session.engine.remoteSecureInputActive,
+                   updatedResult.intent != .uncertain {
+                    result = updatedResult
+                }
+            }
+            guard self.session.remoteSize == interaction.remoteSize else {
+                self.cancelSmartKeyboardDetection(reason: "display-geometry-changed")
+                return
+            }
+            guard !self.session.engine.remoteSecureInputActive else {
+                self.cancelSmartKeyboardDetection(reason: "secure-input-became-active")
+                return
+            }
+            self.logSmartKeyboardDecision(
+                id: generation, stage: result.stage, intent: result.intent,
+                context: result.context, reason: result.reason,
+                modelAvailability: result.modelAvailability,
+                durationMilliseconds: result.durationMilliseconds)
+            if result.intent == .activate, result.context != .unknown {
+                self.smartKeyboardLastRecognizedContext = result.context
+                self.smartKeyboardLastRecognizedPoint = interaction.point
+            }
+            self.finishSmartKeyboardDetection(showKeyboard: result.intent == .activate)
+        }
+    }
+
+    func checkSmartKeyboardAfterRemoteUpdate() {
+        updateSmartKeyboard()
+    }
+
+    private var canRunSmartKeyboardDetection: Bool {
+        isSmartKeyboardEnabledForInput
+            && !smartKeyboardWasDismissed
+            && window?.isKeyWindow == true
+            && window?.windowScene?.activationState == .foregroundActive
+    }
+
+    private var isSmartKeyboardEnabledForInput: Bool {
+        session.settings.smartKeyboard
+            && !session.settings.observeOnly
+            && !session.canvasBridge.hasHardwareKeyboard
+            && session.isConnected
+            && session.canSendInput
+    }
+
+    func cancelSmartKeyboardDetection(reason: String = "invalidated") {
+        let wasPending = smartKeyboardDetectionPending
+        let interactionID = smartKeyboardDetectionGeneration
+        smartKeyboardDetectionGeneration &+= 1
+        smartKeyboardDetectionPending = false
+        smartKeyboardDetectionTimeout?.cancel()
+        smartKeyboardDetectionTimeout = nil
+#if DEBUG
+        if wasPending {
+            SmartKeyboardVisualContext.logger.debug(
+                "cancel interaction=\(interactionID) reason=\(reason)")
+        }
+#endif
+    }
+
+    private func finishSmartKeyboardDetection(showKeyboard: Bool) {
+        cancelSmartKeyboardDetection(reason: "decision-complete")
+        if showKeyboard, canRunSmartKeyboardDetection {
+            session.canvasBridge.showKeyboardAutomatically()
+        }
+    }
+
+    private func isCurrentSmartKeyboardInteraction(_ id: UInt64) -> Bool {
+        smartKeyboardDetectionPending
+            && smartKeyboardDetectionGeneration == id
+            && canRunSmartKeyboardDetection
+    }
+
+    private func previousSmartKeyboardContext(near point: CGPoint) -> SmartKeyboardContext? {
+        guard let previousPoint = smartKeyboardLastRecognizedPoint,
+              hypot(previousPoint.x - point.x, previousPoint.y - point.y) <= 500 else {
+            return nil
+        }
+        return smartKeyboardLastRecognizedContext
+    }
+
+    private func logSmartKeyboardInteraction(id: UInt64) {
+#if DEBUG
+        let recentlyTyped = ProcessInfo.processInfo.systemUptime
+            <= smartKeyboardRecentTypingDeadline
+        let previousContext = smartKeyboardLastRecognizedContext?.rawValue ?? "none"
+        SmartKeyboardVisualContext.logger.debug(
+            "interaction=\(id) signals=intentional-tap,cursor-revision-\(session.engine.remoteCursorRevision),"
+                + "hardware-keyboard-\(session.canvasBridge.hasHardwareKeyboard),"
+                + "secure-input-\(session.engine.remoteSecureInputActive),"
+                + "recent-typing-\(recentlyTyped) previous-context-\(previousContext) "
+                + "stage=native pending=vision")
+#endif
+    }
+
+    private func logSmartKeyboardDecision(
+        id: UInt64,
+        stage: SmartKeyboardStage,
+        intent: SmartKeyboardIntent,
+        context: SmartKeyboardContext,
+        reason: String,
+        modelAvailability: String,
+        durationMilliseconds: UInt64
+    ) {
+#if DEBUG
+        SmartKeyboardVisualContext.logger.debug(
+            "interaction=\(id) stage=\(stage.rawValue) category=\(context.rawValue) "
+                + "model=\(modelAvailability) decision=\(intent.rawValue) "
+                + "reason=\(reason) duration=\(durationMilliseconds)ms")
+#endif
+    }
+
+    private func logStaleSmartKeyboardResult(id: UInt64, reason: String) {
+#if DEBUG
+        SmartKeyboardVisualContext.logger.debug(
+            "stale-result interaction=\(id) rejected reason=\(reason)")
+#endif
     }
 
     private func secondaryClick(at viewPoint: CGPoint) {
@@ -387,6 +746,9 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     func clickAtPointer(_ button: PointerButtons) {
         guard session.canSendInput else { return }
         session.click(button, at: pointerLocation)
+        if button == .left {
+            waitForSmartKeyboardFocusUpdate(at: pointerLocation)
+        }
     }
 
     func setDragAtPointer(_ isDown: Bool) {
@@ -464,6 +826,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
                 recognizer.scale = 1
                 return
             }
+            noteManualViewportAdjustment()
             session.viewport.magnify(by: recognizer.scale, around: centroid)
             recognizer.scale = 1
             // Fingers that travel while pinching carry the picture with them.
@@ -486,6 +849,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         guard recognizer.state == .changed else { return }
         let translation = recognizer.translation(in: self)
         recognizer.setTranslation(.zero, in: self)
+        noteManualViewportAdjustment()
         session.viewport.pan(by: CGSize(width: translation.x, height: translation.y))
     }
 
@@ -639,54 +1003,240 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
 
     /// The touch among `touches` that is a pointing device or a Pencil.
     /// Finger touches are left to the gesture recognisers.
-    private func precisionTouch(in touches: Set<UITouch>) -> UITouch? {
-        touches.first { $0.type == .indirectPointer || $0.type == .pencil }
+    private func handleNativeContacts(
+        _ touches: Set<UITouch>,
+        phase: AppleHIDTouchPhase,
+        event: UIEvent?
+    ) {
+        if phase == .moved {
+            var samples: [(timestamp: TimeInterval, identifier: Int64, point: CGPoint)] = []
+            for touch in touches where touch.type == .direct {
+                guard let identifier = nativeTouchTracker.identifier(for: touch) else { continue }
+                let coalescedTouches = event?.coalescedTouches(for: touch) ?? [touch]
+                for sample in coalescedTouches {
+                    nativeTouchTracker.recordMovement(sample, in: self)
+                    guard let point = remotePoint(at: sample.location(in: self)) else { continue }
+                    samples.append((sample.timestamp, identifier, point))
+                }
+            }
+            samples.sort {
+                if $0.timestamp == $1.timestamp {
+                    return $0.identifier < $1.identifier
+                }
+                return $0.timestamp < $1.timestamp
+            }
+            for sample in samples {
+                nativeTouchTracker.record(sample.point, for: sample.identifier)
+                keyboardRevealAnchor = sample.point
+                session.nativeTouch(
+                    id: sample.identifier,
+                    phase: .moved,
+                    at: sample.point)
+            }
+            return
+        }
+
+        var contactSetChanged = false
+        for touch in touches where touch.type == .direct {
+            let identifier: Int64
+            if phase == .began {
+                guard capturesNativeTouches else { continue }
+                identifier = nativeTouchTracker.begin(touch, at: touch.location(in: self))
+                contactSetChanged = true
+            } else if let existing = nativeTouchTracker.identifier(for: touch) {
+                identifier = existing
+            } else {
+                continue
+            }
+            let mappedPoint = remotePoint(at: touch.location(in: self))
+            let point: CGPoint
+            if let mappedPoint {
+                point = mappedPoint
+                nativeTouchTracker.record(mappedPoint, for: identifier)
+                keyboardRevealAnchor = mappedPoint
+            } else if phase == .ended || phase == .cancelled,
+                      let lastPoint = nativeTouchTracker.lastLocation(for: identifier) {
+                point = lastPoint
+            } else {
+                if phase == .began {
+                    nativeTouchTracker.finish(touch, identifier: identifier)
+                }
+                continue
+            }
+            session.nativeTouch(id: identifier, phase: phase, at: point)
+            if phase == .ended || phase == .cancelled {
+                nativeTouchTracker.finish(touch, identifier: identifier)
+                contactSetChanged = true
+            }
+        }
+        if contactSetChanged {
+            refreshCursorVisibility()
+        }
+    }
+
+    func cancelNativeContacts() {
+        for identifier in nativeTouchTracker.activeIdentifiers {
+            session.nativeTouch(
+                id: identifier,
+                phase: .cancelled,
+                at: nativeTouchTracker.lastLocation(for: identifier) ?? pointerLocation)
+        }
+        nativeTouchTracker.reset()
+        refreshCursorVisibility()
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         // Whatever the touch turns out to be, it is on the remote screen.
         session.canvasBridge.canvasTouches &+= 1
-        guard session.canSendInput, let touch = precisionTouch(in: touches) else {
+        guard session.canSendInput else {
             super.touchesBegan(touches, with: event)
             return
         }
-        claimFocus()
-        stopMomentum()
-        guard let remote = remotePoint(at: touch.location(in: self)) else { return }
-        buttons = touch.type == .pencil ? .left : pointerButtons(for: event)
-        setPointer(remote)
+        let directTouches = Set(touches.filter { $0.type == .direct })
+        let beginsNativeContact = capturesNativeTouches && !directTouches.isEmpty
+        let precisionTouches = touches.filter { $0.type == .indirectPointer || $0.type == .pencil }
+        if beginsNativeContact {
+            suppressPrecisionTouches(in: event?.allTouches ?? Set(touches))
+        } else if nativeTouchTracker.hasActiveContacts {
+            suppressPrecisionTouches(in: precisionTouches)
+        }
+        if !beginsNativeContact, !nativeTouchTracker.hasActiveContacts {
+            for touch in precisionTouches {
+                guard !isPrecisionTouchSuppressed(touch) else { continue }
+                claimFocus()
+                stopMomentum()
+                if let remote = remotePoint(at: touch.location(in: self)) {
+                    buttons = touch.type == .pencil ? .left : pointerButtons(for: event)
+                    setPointer(remote)
+                }
+            }
+        }
+        if beginsNativeContact {
+            claimFocus()
+            stopMomentum()
+            stopEdgePan()
+            releasePointerButtonsForNativeTouch()
+            handleNativeContacts(directTouches, phase: .began, event: event)
+            return
+        }
+        if !precisionTouches.isEmpty, directTouches.isEmpty { return }
+        guard session.settings.touchInput != .mouse else { return }
+        if !directTouches.isEmpty {
+            super.touchesBegan(directTouches, with: event)
+        }
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard session.canSendInput, let touch = precisionTouch(in: touches) else {
+        let hadNativeContacts = nativeTouchTracker.hasActiveContacts
+        let trackedNativeTouches = Set(touches.filter {
+            $0.type == .direct && nativeTouchTracker.identifier(for: $0) != nil
+        })
+        if !trackedNativeTouches.isEmpty {
+            handleNativeContacts(
+                trackedNativeTouches,
+                phase: capturesNativeTouches ? .moved : .cancelled,
+                event: event)
+        }
+        let precisionTouches = touches.filter { $0.type == .indirectPointer || $0.type == .pencil }
+        if hadNativeContacts {
+            suppressPrecisionTouches(in: precisionTouches)
+        }
+        if session.canSendInput, !hadNativeContacts {
+            for touch in precisionTouches {
+                guard !isPrecisionTouchSuppressed(touch) else { continue }
+                // Coalesced touches carry the Pencil's full sampling rate; the last
+                // one is enough for a pointer position.
+                let latest = event?.coalescedTouches(for: touch)?.last ?? touch
+                if let remote = remotePoint(at: latest.location(in: self)) {
+                    if touch.type != .pencil { buttons = pointerButtons(for: event) }
+                    setPointer(remote)
+                    updateEdgePan(for: latest.location(in: self))
+                }
+            }
+        }
+        if !trackedNativeTouches.isEmpty || !precisionTouches.isEmpty { return }
+        guard session.canSendInput else {
             super.touchesMoved(touches, with: event)
             return
         }
-        // Coalesced touches carry the Pencil's full sampling rate; the last
-        // one is enough for a pointer position.
-        let latest = event?.coalescedTouches(for: touch)?.last ?? touch
-        guard let remote = remotePoint(at: latest.location(in: self)) else { return }
-        if touch.type != .pencil {
-            buttons = pointerButtons(for: event)
+        let directTouches = Set(touches.filter { $0.type == .direct })
+        if capturesNativeTouches {
+            handleNativeContacts(directTouches, phase: .moved, event: event)
+            return
         }
-        setPointer(remote)
-        updateEdgePan(for: latest.location(in: self))
+        guard session.settings.touchInput != .mouse else { return }
+        if !directTouches.isEmpty {
+            super.touchesMoved(directTouches, with: event)
+        }
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = precisionTouch(in: touches) else {
-            super.touchesEnded(touches, with: event)
+        let hadNativeContacts = nativeTouchTracker.hasActiveContacts
+        let trackedNativeTouches = Set(touches.filter {
+            $0.type == .direct && nativeTouchTracker.identifier(for: $0) != nil
+        })
+        let endedWithSingleTap = nativeTouchTracker.activeIdentifiers.count == 1
+            && trackedNativeTouches.count == 1
+            && trackedNativeTouches.first.map { nativeTouchTracker.isTap($0, in: self) } == true
+        let tapPoint = endedWithSingleTap
+            ? trackedNativeTouches.first.flatMap { remotePoint(at: $0.location(in: self)) }
+            : nil
+        if !trackedNativeTouches.isEmpty {
+            handleNativeContacts(trackedNativeTouches, phase: .ended, event: event)
+            if let tapPoint {
+                waitForSmartKeyboardFocusUpdate(at: tapPoint)
+            }
+        }
+        let precisionTouches = touches.filter { $0.type == .indirectPointer || $0.type == .pencil }
+        if !hadNativeContacts {
+            for touch in precisionTouches {
+                if clearPrecisionTouchSuppression(for: touch) { continue }
+                finishPrecisionTouch(touch)
+            }
+        } else {
+            suppressPrecisionTouches(in: precisionTouches)
+            clearPrecisionTouchSuppressions(in: precisionTouches)
+        }
+        if hadNativeContacts || !trackedNativeTouches.isEmpty || !precisionTouches.isEmpty { return }
+        let directTouches = Set(touches.filter { $0.type == .direct })
+        if capturesNativeTouches {
+            handleNativeContacts(directTouches, phase: .ended, event: event)
             return
         }
-        finishPrecisionTouch(touch)
+        guard session.settings.touchInput != .mouse else { return }
+        if !directTouches.isEmpty {
+            super.touchesEnded(directTouches, with: event)
+        }
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = precisionTouch(in: touches) else {
-            super.touchesCancelled(touches, with: event)
+        let hadNativeContacts = nativeTouchTracker.hasActiveContacts
+        let trackedNativeTouches = Set(touches.filter {
+            $0.type == .direct && nativeTouchTracker.identifier(for: $0) != nil
+        })
+        if !trackedNativeTouches.isEmpty {
+            handleNativeContacts(trackedNativeTouches, phase: .cancelled, event: event)
+        }
+        let precisionTouches = touches.filter { $0.type == .indirectPointer || $0.type == .pencil }
+        if !hadNativeContacts {
+            for touch in precisionTouches {
+                if clearPrecisionTouchSuppression(for: touch) { continue }
+                finishPrecisionTouch(touch)
+            }
+        } else {
+            suppressPrecisionTouches(in: precisionTouches)
+            clearPrecisionTouchSuppressions(in: precisionTouches)
+        }
+        if hadNativeContacts || !trackedNativeTouches.isEmpty || !precisionTouches.isEmpty { return }
+        let directTouches = Set(touches.filter { $0.type == .direct })
+        if capturesNativeTouches {
+            handleNativeContacts(directTouches, phase: .cancelled, event: event)
             return
         }
-        finishPrecisionTouch(touch)
+        guard session.settings.touchInput != .mouse else { return }
+        if !directTouches.isEmpty {
+            super.touchesCancelled(directTouches, with: event)
+        }
     }
 
     private func finishPrecisionTouch(_ touch: UITouch) {
@@ -698,6 +1248,33 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         } else {
             session.pointer(buttons: [], at: pointerLocation)
         }
+    }
+
+    private func suppressPrecisionTouches<S: Sequence>(in touches: S) where S.Element == UITouch {
+        for touch in touches where touch.type == .indirectPointer || touch.type == .pencil {
+            suppressedPrecisionTouchIdentifiers.insert(ObjectIdentifier(touch))
+        }
+    }
+
+    private func isPrecisionTouchSuppressed(_ touch: UITouch) -> Bool {
+        suppressedPrecisionTouchIdentifiers.contains(ObjectIdentifier(touch))
+    }
+
+    @discardableResult
+    private func clearPrecisionTouchSuppression(for touch: UITouch) -> Bool {
+        suppressedPrecisionTouchIdentifiers.remove(ObjectIdentifier(touch)) != nil
+    }
+
+    private func clearPrecisionTouchSuppressions<S: Sequence>(in touches: S) where S.Element == UITouch {
+        for touch in touches {
+            _ = clearPrecisionTouchSuppression(for: touch)
+        }
+    }
+
+    private func releasePointerButtonsForNativeTouch() {
+        guard !buttons.isEmpty else { return }
+        buttons = []
+        session.pointer(buttons: [], at: pointerLocation)
     }
 
     // MARK: Edge panning
@@ -724,7 +1301,9 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     }
 
     @objc private func stepEdgePan(_ link: CADisplayLink) {
-        guard let viewPoint = lastDragViewPoint else {
+        guard !nativeTouchTracker.hasActiveContacts,
+              session.canSendInput,
+              let viewPoint = lastDragViewPoint else {
             stopEdgePan()
             return
         }
@@ -739,6 +1318,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         let velocity = CGSize(
             width: speed(viewPoint.x - usable.minX) - speed(usable.maxX - viewPoint.x),
             height: speed(viewPoint.y - usable.minY) - speed(usable.maxY - viewPoint.y))
+        noteManualViewportAdjustment()
         let before = session.viewport.offset
         session.viewport.pan(by: CGSize(
             width: velocity.width * link.duration, height: velocity.height * link.duration))
@@ -757,6 +1337,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     func stopEdgePan() {
         edgePanLink?.invalidate()
         edgePanLink = nil
+        lastDragViewPoint = nil
     }
 
     // MARK: Cleanup
@@ -764,6 +1345,8 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     /// Releases anything held down, so nothing stays stuck when the view
     /// stops receiving events.
     func releaseAllInput() {
+        cancelNativeContacts()
+        suppressedPrecisionTouchIdentifiers.removeAll(keepingCapacity: true)
         if !buttons.isEmpty {
             buttons = []
             session.pointer(buttons: [], at: pointerLocation)

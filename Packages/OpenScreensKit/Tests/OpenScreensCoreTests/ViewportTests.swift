@@ -558,6 +558,42 @@ struct ViewportTests {
         #expect(fitted.offset == .zero)
     }
 
+    @Test func revealClearsAContainedFloatingObstructionByOneBackingPixel() {
+        var viewport = zoomedViewport()
+        let remotePoint = CGPoint(x: 800, y: 600)
+        let obstruction = CGRect(x: 350, y: 250, width: 150, height: 200)
+        let before = viewport.viewPoint(for: remotePoint)
+        #expect(obstruction.contains(before))
+
+        #expect(viewport.reveal(remotePoint, from: obstruction))
+
+        let after = viewport.viewPoint(for: remotePoint)
+        #expect(!obstruction.contains(after))
+        #expect(close(hypot(after.x - before.x, after.y - before.y), 50.5))
+    }
+
+    @Test func revealIgnoresPointsOutsideAFloatingObstruction() {
+        var viewport = zoomedViewport()
+        let before = viewport
+
+        #expect(!viewport.reveal(
+            CGPoint(x: 800, y: 600),
+            from: CGRect(x: 0, y: 0, width: 10, height: 10)))
+        #expect(viewport == before)
+        #expect(!viewport.reveal(CGPoint(x: 800, y: 600), from: .zero))
+    }
+
+    @Test func revealTriesAnotherDirectionWhenTheNearestPanIsClamped() {
+        var viewport = zoomedViewport()
+        viewport.pan(by: CGSize(width: 395, height: 0))
+        let remotePoint = CGPoint(x: 1590, y: 600)
+        let obstruction = CGRect(x: 1570, y: 250, width: 29, height: 100)
+        #expect(obstruction.contains(viewport.viewPoint(for: remotePoint)))
+
+        #expect(viewport.reveal(remotePoint, from: obstruction))
+        #expect(!obstruction.contains(viewport.viewPoint(for: remotePoint)))
+    }
+
     // MARK: Changes around the viewport
 
     @Test func changingTheScalingModeStartsFromItsDefaultLayout() {
