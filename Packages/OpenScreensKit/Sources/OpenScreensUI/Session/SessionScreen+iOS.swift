@@ -1,5 +1,6 @@
 #if os(iOS)
 import OpenScreensCore
+import rootshellVNC
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -119,13 +120,18 @@ struct SessionScreen: View {
             UIApplication.shared.isIdleTimerDisabled = connected && model.settings.keepsDisplayAwake
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
-            if phase == .active {
-                if session.engine.suspendsDisplayPresentation {
-                    session.engine.reconcileDisplayPresentation()
-                }
+            switch phase {
+            case .active:
+                session.updateScenePhase(.active)
                 session.requestKeyboardFocus()
-            } else {
-                session.engine.suspendsDisplayPresentation = true
+            case .inactive:
+                session.updateScenePhase(.inactive)
+                bridge.deactivateInput()
+            case .background:
+                session.updateScenePhase(.background)
+                bridge.deactivateInput()
+            @unknown default:
+                session.updateScenePhase(.inactive)
                 bridge.deactivateInput()
             }
         }

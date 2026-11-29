@@ -8,6 +8,15 @@ import RFBRendering
 import UIKit
 #endif
 
+#if canImport(UIKit)
+/// Lifecycle of the iOS or iPadOS scene presenting a session.
+public enum VNCScenePhase: Sendable {
+    case active
+    case inactive
+    case background
+}
+#endif
+
 private actor MediaRecoveryCoordinator {
     private var active = false
 
@@ -1268,11 +1277,7 @@ public final class VNCSession {
     public private(set) var endedByRemoteUser = false
     #if canImport(UIKit)
     @ObservationIgnored
-    private var backgroundLifecycleTask: Task<Void, Never>?
-    @ObservationIgnored
-    private var foregroundLifecycleTask: Task<Void, Never>?
-    @ObservationIgnored
-    private var mediaWasBackgrounded = false
+    private var sceneWasBackgrounded = false
 
     /// Whether the session still had a live or recovering connection at the
     /// moment the app was backgrounded.
@@ -1326,18 +1331,11 @@ public final class VNCSession {
                 source: "High Performance full frame",
                 highPerformanceGeneration: streamGeneration)
         }
-        #if canImport(UIKit)
-        observeApplicationLifecycle()
-        #endif
     }
 
     deinit {
         reconnectTask?.cancel()
         remoteAudioPlayer?.stop()
-        #if canImport(UIKit)
-        backgroundLifecycleTask?.cancel()
-        foregroundLifecycleTask?.cancel()
-        #endif
     }
 
     // MARK: - Connection
@@ -4818,41 +4816,42 @@ public final class VNCSession {
     }
 
     #if canImport(UIKit)
-    /// UIKit can suspend the process long enough for RTP to advance beyond the
-    /// half-range rule normally used to distinguish a late UInt16 sequence.
-    /// Preserve the live TCP/media session and mark only receive-side ordering
-    /// state at both sides of the suspension boundary.
-    private func observeApplicationLifecycle() {
-        backgroundLifecycleTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(
-                named: UIApplication.didEnterBackgroundNotification
-            ) {
-                guard !Task.isCancelled, let self else { return }
-                mediaWasBackgrounded = true
-                switch connectionState {
-                case .connected, .connecting, .reconnecting:
-                    wasLiveWhenBackgrounded = true
-                case .idle, .disconnecting, .disconnected, .failed:
-                    wasLiveWhenBackgrounded = false
-                }
-                noteMediaInterruptionBoundary(requestRefresh: false)
-            }
-        }
-        foregroundLifecycleTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(
-                named: UIApplication.willEnterForegroundNotification
-            ) {
-                guard !Task.isCancelled, let self else { return }
-                guard mediaWasBackgrounded else { continue }
-                mediaWasBackgrounded = false
-                let wasLive = wasLiveWhenBackgrounded
+    /// A scene's phase is more precise than app-wide notifications on iPad,
+    /// where another OpenScreens window can keep the app in the foreground.
+    /// - Parameter phase: The phase of the scene presenting this session.
+    public func updateScenePhase(_ phase: VNCScenePhase) {
+        switch phase {
+        case .inactive:
+            suspendsDisplayPresentation = true
+
+        case .background:
+            suspendsDisplayPresentation = true
+            suspendsRemoteDisplaySizeUpdates = true
+            sceneWasBackgrounded = true
+            switch connectionState {
+            case .connected, .connecting, .reconnecting:
+                wasLiveWhenBackgrounded = true
+            case .idle, .disconnecting, .disconnected, .failed:
                 wasLiveWhenBackgrounded = false
-                // Only a session that went into the background alive can have
-                // been killed by the background.
-                if wasLive { armSuspensionResumeWindow() }
-                noteMediaInterruptionBoundary(requestRefresh: true)
-                if wasLive { resumeReconnectIfTransportAlreadyLost() }
             }
+            noteMediaInterruptionBoundary(requestRefresh: false)
+
+        case .active:
+            suspendsRemoteDisplaySizeUpdates = false
+            if suspendsDisplayPresentation {
+                reconcileDisplayPresentation()
+            }
+            guard sceneWasBackgrounded else { return }
+            sceneWasBackgrounded = false
+            let wasLive = wasLiveWhenBackgrounded
+            wasLiveWhenBackgrounded = false
+            guard wasLive else { return }
+
+            // A suspended transport may still report connected until its read
+            // loop resumes. Refreshing also replaces stale frames immediately.
+            armSuspensionResumeWindow()
+            noteMediaInterruptionBoundary(requestRefresh: true)
+            resumeReconnectIfTransportAlreadyLost()
         }
     }
 
@@ -4889,6 +4888,7 @@ public final class VNCSession {
     /// already saw, and left parked, is not made stale by an app switch.
     private func resumeReconnectIfTransportAlreadyLost() {
         guard !intentionallyDisconnected,
+              !endedByRemoteUser,
               hasEstablishedConnection,
               activeCredentials != nil,
               reconnectTask == nil,

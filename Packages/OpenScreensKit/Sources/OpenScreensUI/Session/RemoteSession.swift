@@ -257,6 +257,13 @@ public final class RemoteSession: Identifiable {
 
     public var isConnected: Bool { engine.connectionState.isConnected }
 
+    #if os(iOS)
+    /// Updates connection recovery and presentation for this session's scene.
+    public func updateScenePhase(_ phase: VNCScenePhase) {
+        engine.updateScenePhase(phase)
+    }
+    #endif
+
     /// What the connection is doing right now, for the connecting overlay.
     public var progressDescription: String? {
         engine.connectionPhaseDescription
