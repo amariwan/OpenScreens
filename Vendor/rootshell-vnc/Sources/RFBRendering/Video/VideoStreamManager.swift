@@ -63,11 +63,37 @@ public struct VideoDecoderFailure: Sendable, Equatable {
 public struct VideoFrameGeometry: Sendable, Equatable {
     public let width: Int
     public let height: Int
+    public let streamGeneration: UInt64
     public let mediaGeneration: UInt64
 
-    public init(width: Int, height: Int, mediaGeneration: UInt64) {
+    public init(
+        width: Int,
+        height: Int,
+        streamGeneration: UInt64 = 0,
+        mediaGeneration: UInt64
+    ) {
         self.width = width
         self.height = height
+        self.streamGeneration = streamGeneration
+        self.mediaGeneration = mediaGeneration
+    }
+}
+
+/// Identifies the stream and negotiated media generation that produced a
+/// decoded frame. Both components are required because stream restarts begin
+/// a new media-generation counter at one.
+public struct VideoFrameGeneration: Sendable, Equatable {
+    public let sessionGeneration: UInt64
+    public let streamGeneration: UInt64
+    public let mediaGeneration: UInt64
+
+    public init(
+        sessionGeneration: UInt64 = 0,
+        streamGeneration: UInt64,
+        mediaGeneration: UInt64
+    ) {
+        self.sessionGeneration = sessionGeneration
+        self.streamGeneration = streamGeneration
         self.mediaGeneration = mediaGeneration
     }
 }
@@ -124,11 +150,18 @@ public final class VideoStreamManager: @unchecked Sendable {
 
     /// Delivers a decoded frame and the source SSRC (which screen band it is).
     public typealias FrameCallback = @Sendable (CVPixelBuffer, UInt32) -> Void
+    /// Delivers a decoded frame together with the media generation that
+    /// submitted it. Consumers can reject callbacks that race a renegotiation.
+    public typealias GenerationFrameCallback = @Sendable (
+        CVPixelBuffer,
+        UInt32,
+        VideoFrameGeneration
+    ) -> Void
 
     private let lock = NSLock()
     private var decoder: HEVCDecoder?
     private var demuxer: RTPDemuxer
-    private var frameCallback: FrameCallback?
+    private var frameCallback: GenerationFrameCallback?
     private var _isActive: Bool = false
     private var usesDecodingOrderNumbers = true
     private var numberOfTiles = 4
@@ -137,6 +170,10 @@ public final class VideoStreamManager: @unchecked Sendable {
     /// AVC negotiation generation inside the still-live RFB stream. Unlike
     /// `streamGeneration`, this advances for display-size renegotiations.
     private var mediaGeneration: UInt64 = 0
+    /// Highest renegotiation synchronously observed but not yet applied on
+    /// the media queue. Prevents delayed queue work from reviving an older
+    /// media generation after a newer transition was already announced.
+    private var pendingMediaGeneration: UInt64?
     private var fullFrameWidth = 0
     private var fullFrameHeight = 0
     private var codedBandHeight = 0
@@ -144,6 +181,14 @@ public final class VideoStreamManager: @unchecked Sendable {
     private var presentationTimeline = HEVCPresentationTimeline()
     private var submittedFrameCount: UInt64 = 0
     private var decoderOutputCount: UInt64 = 0
+#if DEBUG
+    private var lastLoggedDecodedFrame: (
+        streamGeneration: UInt64,
+        mediaGeneration: UInt64,
+        width: Int,
+        height: Int
+    )?
+#endif
     private var lastSubmissionNanos: UInt64 = 0
     private var lastDecoderOutputNanos: UInt64 = 0
     private var droppedPacketLogCount = 0
@@ -301,17 +346,39 @@ public final class VideoStreamManager: @unchecked Sendable {
         numberOfTiles: Int? = nil,
         frameCallback: @escaping FrameCallback
     ) {
+        startStream(
+            streamID: streamID,
+            width: width,
+            height: height,
+            usesDecodingOrderNumbers: usesDecodingOrderNumbers,
+            numberOfTiles: numberOfTiles,
+            generationFrameCallback: { pixelBuffer, ssrc, _ in
+                frameCallback(pixelBuffer, ssrc)
+            })
+    }
+
+    /// Generation-aware variant used by renderers that must reject a callback
+    /// already in flight when the transport starts a replacement media stream.
+    public func startStream(
+        streamID: UInt32,
+        width: Int,
+        height: Int,
+        usesDecodingOrderNumbers: Bool = true,
+        numberOfTiles: Int? = nil,
+        generationFrameCallback: @escaping GenerationFrameCallback
+    ) {
         lock.lock()
         let retiredDecoders = _stopStreamLocked()
         self.streamID = streamID
         self.mediaGeneration = 1
+        self.pendingMediaGeneration = nil
         self.fullFrameWidth = width
         self.fullFrameHeight = height
         self.usesDecodingOrderNumbers = usesDecodingOrderNumbers
         self.numberOfTiles = numberOfTiles ?? (usesDecodingOrderNumbers ? 4 : 1)
         self.donReorderBuffer = CompoundHEVCDONReorderBuffer(
             expectedSourceCount: self.numberOfTiles)
-        self.frameCallback = frameCallback
+        self.frameCallback = generationFrameCallback
         self.presentationTimeline.reset()
         self.submittedFrameCount = 0
         self.decoderOutputCount = 0
@@ -326,7 +393,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         decoder = makeDecoder(
             streamGeneration: streamGeneration,
             mediaGeneration: mediaGeneration,
-            frameCallback: frameCallback)
+            frameCallback: generationFrameCallback)
         lock.unlock()
         retireDecoders(retiredDecoders)
     }
@@ -350,20 +417,34 @@ public final class VideoStreamManager: @unchecked Sendable {
     /// session's serial media queue orders it before the new generation's RTP.
     public func prepareForStreamReconfiguration(
         mediaGeneration: UInt64,
-        numberOfTiles: Int? = nil
+        numberOfTiles: Int? = nil,
+        expectedStreamGeneration: UInt64? = nil
     ) {
         let retiredDecoder: HEVCDecoder?
 
         lock.lock()
         guard _isActive,
               mediaGeneration > self.mediaGeneration,
+              expectedStreamGeneration == nil
+                || expectedStreamGeneration == streamGeneration,
+              expectedStreamGeneration == nil
+                || pendingMediaGeneration == mediaGeneration,
               let callback = frameCallback else {
             lock.unlock()
             return
         }
 
         self.mediaGeneration = mediaGeneration
+        pendingMediaGeneration = nil
+#if DEBUG
+        let currentStreamGeneration = streamGeneration
+        let retainedFrameWidth = fullFrameWidth
+        let retainedFrameHeight = fullFrameHeight
+#endif
         self.numberOfTiles = max(1, numberOfTiles ?? self.numberOfTiles)
+#if DEBUG
+        let preparedTileCount = self.numberOfTiles
+#endif
         self.usesDecodingOrderNumbers = self.numberOfTiles > 1
         retiredDecoder = decoder
         decoder = makeDecoder(
@@ -398,6 +479,68 @@ public final class VideoStreamManager: @unchecked Sendable {
 
         retireDecoders([retiredDecoder].compactMap { $0 })
         log.info("Prepared public video decoder for negotiated media generation")
+#if DEBUG
+        log.debug(
+            "[SCALING] prepared video generation stream=\(currentStreamGeneration) "
+                + "media=\(mediaGeneration) tiles=\(preparedTileCount) "
+                + "retainedFramePixels=\(retainedFrameWidth)x\(retainedFrameHeight)")
+#endif
+    }
+
+    /// Records a transition before its decoder rebuild is queued. This is a
+    /// short lock-only operation; decoder retirement and VideoToolbox draining
+    /// remain on the media queue and never hold this manager lock.
+    @discardableResult
+    public func markMediaGenerationPending(
+        _ mediaGeneration: UInt64,
+        expectedStreamGeneration: UInt64
+    ) -> Bool {
+        lock.lock()
+        guard _isActive, streamGeneration == expectedStreamGeneration else {
+#if DEBUG
+            let currentStreamGeneration = streamGeneration
+            let isActive = _isActive
+#endif
+            lock.unlock()
+#if DEBUG
+            log.debug(
+                "[SCALING] rejected pending media generation "
+                    + "incomingStream=\(expectedStreamGeneration) "
+                    + "currentStream=\(currentStreamGeneration) active=\(isActive) "
+                    + "incomingMedia=\(mediaGeneration)")
+#endif
+            return false
+        }
+        if pendingMediaGeneration == mediaGeneration {
+            lock.unlock()
+            return true
+        }
+        let highestObserved = max(self.mediaGeneration, pendingMediaGeneration ?? 0)
+        guard mediaGeneration > highestObserved else {
+#if DEBUG
+            let currentStreamGeneration = streamGeneration
+#endif
+            lock.unlock()
+#if DEBUG
+            log.debug(
+                "[SCALING] rejected pending media generation "
+                    + "reason=not-newer streamGeneration=\(currentStreamGeneration) "
+                    + "incomingMedia=\(mediaGeneration) highestObserved=\(highestObserved)")
+#endif
+            return false
+        }
+        pendingMediaGeneration = mediaGeneration
+#if DEBUG
+        let currentStreamGeneration = streamGeneration
+        let currentMediaGeneration = self.mediaGeneration
+#endif
+        lock.unlock()
+#if DEBUG
+        log.debug(
+            "[SCALING] pending media generation stream=\(currentStreamGeneration) "
+                + "currentMedia=\(currentMediaGeneration) pendingMedia=\(mediaGeneration)")
+#endif
+        return true
     }
 
     @discardableResult
@@ -832,6 +975,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         fullFrameWidth = 0
         fullFrameHeight = 0
         mediaGeneration = 0
+        pendingMediaGeneration = nil
         codedBandHeight = 0
         expectedBandCount = 0
         seenVideoSSRCs.removeAll()
@@ -1154,6 +1298,7 @@ public final class VideoStreamManager: @unchecked Sendable {
             update = VideoFrameGeometry(
                 width: width,
                 height: height,
+                streamGeneration: streamGeneration,
                 mediaGeneration: mediaGeneration)
             callback = onFrameGeometryChange
         } else {
@@ -1167,6 +1312,12 @@ public final class VideoStreamManager: @unchecked Sendable {
             log.info(
                 "HEVC media geometry \(update.width)x\(update.height) "
                     + "generation=\(update.mediaGeneration)")
+#if DEBUG
+            log.debug(
+                "[SCALING] HEVC media geometry codedPixels=\(update.width)x\(update.height) "
+                    + "streamGeneration=\(update.streamGeneration) "
+                    + "mediaGeneration=\(update.mediaGeneration)")
+#endif
             callback?(update)
         }
         return update
@@ -1254,9 +1405,15 @@ public final class VideoStreamManager: @unchecked Sendable {
     private func makeDecoder(
         streamGeneration: UInt64,
         mediaGeneration: UInt64,
-        frameCallback: @escaping FrameCallback
+        frameCallback: @escaping GenerationFrameCallback
     ) -> HEVCDecoder {
-        let orderer = DecodedFrameOrderer(callback: frameCallback)
+        let generation = VideoFrameGeneration(
+            sessionGeneration: 0,
+            streamGeneration: streamGeneration,
+            mediaGeneration: mediaGeneration)
+        let orderer = DecodedFrameOrderer(
+            generation: generation,
+            callback: frameCallback)
         return HEVCDecoder(
             frameCallback: { [weak self] pixelBuffer, pts, frameTag in
                 guard let result = self?.recordDecoderOutput(
@@ -1270,6 +1427,12 @@ public final class VideoStreamManager: @unchecked Sendable {
                     self?.log.warning(
                         "Completed compound HEVC recovery after decoded IDR output")
                 }
+#if DEBUG
+                self?.logDecodedFrameDimensions(
+                    pixelBuffer,
+                    streamGeneration: streamGeneration,
+                    mediaGeneration: mediaGeneration)
+#endif
                 orderer.submit(
                     pixelBuffer: pixelBuffer,
                     pts: pts,
@@ -1284,6 +1447,30 @@ public final class VideoStreamManager: @unchecked Sendable {
                     ssrc: frameTag)
             })
     }
+
+#if DEBUG
+    private func logDecodedFrameDimensions(
+        _ pixelBuffer: CVPixelBuffer,
+        streamGeneration: UInt64,
+        mediaGeneration: UInt64
+    ) {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        lock.lock()
+        let changed = lastLoggedDecodedFrame?.streamGeneration != streamGeneration
+            || lastLoggedDecodedFrame?.mediaGeneration != mediaGeneration
+            || lastLoggedDecodedFrame?.width != width
+            || lastLoggedDecodedFrame?.height != height
+        if changed {
+            lastLoggedDecodedFrame = (streamGeneration, mediaGeneration, width, height)
+        }
+        lock.unlock()
+        guard changed else { return }
+        log.debug(
+            "[SCALING] decoded-frame pixels=\(width)x\(height) "
+                + "streamGeneration=\(streamGeneration) mediaGeneration=\(mediaGeneration)")
+    }
+#endif
 
     private func logMultiNALAccessUnitIfNeeded(don: UInt16, count: Int) {
         guard count > 1 else { return }
@@ -1352,13 +1539,18 @@ public final class VideoStreamManager: @unchecked Sendable {
         private let lock = NSLock()
         private var pending: [Int64: (CVPixelBuffer, UInt32)] = [:]
         private var nextIndex: Int64 = 0
-        private let callback: FrameCallback
+        private let callback: GenerationFrameCallback
+        private let frameGeneration: VideoFrameGeneration
         private let maxHeld = 6
         private let maxHoldNanos: UInt64 = 100_000_000
         private var gapTimerGeneration: UInt64 = 0
         private var gapTimerScheduled = false
 
-        init(callback: @escaping FrameCallback) {
+        init(
+            generation: VideoFrameGeneration,
+            callback: @escaping GenerationFrameCallback
+        ) {
+            self.frameGeneration = generation
             self.callback = callback
         }
 
@@ -1377,7 +1569,7 @@ public final class VideoStreamManager: @unchecked Sendable {
             lock.unlock()
 
             for (buffer, source) in ready {
-                callback(buffer, source)
+                callback(buffer, source, frameGeneration)
             }
         }
 
@@ -1412,7 +1604,7 @@ public final class VideoStreamManager: @unchecked Sendable {
             lock.unlock()
 
             for (buffer, source) in ready {
-                callback(buffer, source)
+                callback(buffer, source, frameGeneration)
             }
         }
 

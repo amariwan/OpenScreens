@@ -228,6 +228,10 @@ public enum SessionEvent: Sendable {
     /// Apple Login Window and lock-screen state changed.
     case appleRemoteSessionState(AppleRemoteSessionState)
 
+    /// Reverse-engineered Apple KeyboardInputSource metadata from encoding
+    /// 0x455. It describes input source and secure-event-input state, not focus.
+    case keyboardInputSource(AppleKeyboardInputSourceMetadata)
+
     /// The server reported a state change other than "nothing happened".
     case appleStateChange(AppleStateChange)
 
@@ -1146,6 +1150,14 @@ public actor TransportSession {
             }
         }
         try await sendClientPayload(payload)
+    }
+
+    /// Sends a native HID digitizer report only when Apple's negotiated
+    /// ServerInit command bitmap explicitly advertises message type 0x26.
+    public func sendAppleHIDTouchReport(_ report: AppleHIDTouchReport) async throws {
+        guard appleServerCapabilities?.supportsServerCommand(
+            AppleServerCapabilities.hidTouchCommand) == true else { return }
+        try await sendClientPayload(report.wireBytes())
     }
 
     /// Serialize one key transition for this server.
@@ -2796,10 +2808,14 @@ public actor TransportSession {
                 if length > 0 {
                     payload.append(try await readControlChannel(exactly: length))
                 }
-                if value == 1109 {
+                if value == 1109,
+                   let metadata = AppleKeyboardInputSourceMetadata(payload: payload) {
+                    continuation?.yield(.keyboardInputSource(metadata))
+                } else if value == 1109 {
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
                     try await sendAppleMediaAutoFrameUpdateIfNeeded()
-                } else if value == 1110 {
+                }
+                if value == 1110 {
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
                     try await sendAppleMediaAutoFrameUpdateIfNeeded()
                     try await sendAppleMediaServerConfigurationIfNeeded()
@@ -4748,8 +4764,12 @@ public actor TransportSession {
                 case 1105:
                     try await handleAppleMediaDisplayInfo2(pixelData)
                 case 1109:
-                    try await sendAppleMediaInitialSetDisplayIfNeeded()
-                    try await sendAppleMediaAutoFrameUpdateIfNeeded()
+                    if let metadata = AppleKeyboardInputSourceMetadata(payload: pixelData) {
+                        continuation?.yield(.keyboardInputSource(metadata))
+                    } else {
+                        try await sendAppleMediaInitialSetDisplayIfNeeded()
+                        try await sendAppleMediaAutoFrameUpdateIfNeeded()
+                    }
                 case 1110:
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
                     try await sendAppleMediaAutoFrameUpdateIfNeeded()

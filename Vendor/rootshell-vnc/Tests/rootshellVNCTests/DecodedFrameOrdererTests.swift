@@ -6,7 +6,9 @@ import XCTest
 final class DecodedFrameOrdererTests: XCTestCase {
     func testOutOfOrderCallbacksAreReleasedInSubmissionOrder() throws {
         let received = LockedSources()
-        let orderer = VideoStreamManager.DecodedFrameOrderer { _, source in
+        let orderer = VideoStreamManager.DecodedFrameOrderer(
+            generation: VideoFrameGeneration(streamGeneration: 1, mediaGeneration: 1)
+        ) { _, source, _ in
             received.append(source)
         }
         let pixelBuffer = try makePixelBuffer()
@@ -27,7 +29,9 @@ final class DecodedFrameOrdererTests: XCTestCase {
     func testSparseOutputSkipsMissingFrameAfterBoundedHold() throws {
         let deliveredSecond = expectation(description: "newer sparse frame delivered")
         let received = LockedSources()
-        let orderer = VideoStreamManager.DecodedFrameOrderer { _, source in
+        let orderer = VideoStreamManager.DecodedFrameOrderer(
+            generation: VideoFrameGeneration(streamGeneration: 1, mediaGeneration: 1)
+        ) { _, source, _ in
             received.append(source)
             if source == 2 { deliveredSecond.fulfill() }
         }

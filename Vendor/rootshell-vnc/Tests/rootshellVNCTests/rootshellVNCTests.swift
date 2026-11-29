@@ -3632,6 +3632,35 @@ final class TouchInputHandlerTests: XCTestCase {
         ])
     }
 
+    func testInputQueueCoalescesTouchMotionButPreservesContactLifecycle() {
+        func touch(
+            x: UInt16,
+            coalescible: Bool,
+            hasActiveContacts: Bool
+        ) -> SessionInputEvent {
+            let contacts = hasActiveContacts
+                ? [AppleHIDTouchContact(slot: 0, identity: 1, x: x, y: 0)]
+                : []
+            return .appleHIDTouch(
+                report: AppleHIDTouchReport(displayID: 1, contacts: contacts),
+                coalescible: coalescible)
+        }
+
+        var queue = SessionInputQueue()
+        queue.enqueue(touch(x: 1, coalescible: false, hasActiveContacts: true))
+        queue.enqueue(touch(x: 2, coalescible: true, hasActiveContacts: true))
+        queue.enqueue(touch(x: 3, coalescible: true, hasActiveContacts: true))
+        queue.enqueue(touch(x: 4, coalescible: false, hasActiveContacts: true))
+        queue.enqueue(touch(x: 5, coalescible: false, hasActiveContacts: false))
+
+        XCTAssertEqual(queue.pending, [
+            touch(x: 1, coalescible: false, hasActiveContacts: true),
+            touch(x: 3, coalescible: true, hasActiveContacts: true),
+            touch(x: 4, coalescible: false, hasActiveContacts: true),
+            touch(x: 5, coalescible: false, hasActiveContacts: false),
+        ])
+    }
+
     func testInputQueueMergesOnlyContinuousScrollSamples() {
         func scroll(
             _ y: Int32,
@@ -3686,6 +3715,45 @@ final class TouchInputHandlerTests: XCTestCase {
         ])
     }
 
+    func testInputQueueRejectsEventsBeyondSafetyLimitWithoutDroppingEarlierTransitions() {
+        var queue = SessionInputQueue()
+        for _ in 0..<SessionInputQueue.maximumPendingEvents {
+            XCTAssertTrue(queue.enqueue(.pause(nanoseconds: 1)))
+        }
+
+        XCTAssertFalse(queue.enqueue(.key(downFlag: true, keysym: 0x61)))
+        XCTAssertEqual(queue.count, SessionInputQueue.maximumPendingEvents)
+        XCTAssertEqual(queue.dequeue(), .pause(nanoseconds: 1))
+        XCTAssertTrue(queue.enqueue(.key(downFlag: true, keysym: 0x61)))
+    }
+
+    func testInputQueueStillCoalescesWhenAtSafetyLimit() {
+        var queue = SessionInputQueue()
+        for index in 0..<(SessionInputQueue.maximumPendingEvents - 3) {
+            XCTAssertTrue(queue.enqueue(.pause(nanoseconds: UInt64(index))))
+        }
+        XCTAssertTrue(queue.enqueue(.key(downFlag: true, keysym: 0x61)))
+        XCTAssertTrue(queue.enqueue(.pointer(buttonMask: 0, x: 10, y: 10)))
+        XCTAssertTrue(queue.enqueue(.pointer(buttonMask: 0, x: 20, y: 20)))
+        XCTAssertEqual(queue.count, SessionInputQueue.maximumPendingEvents)
+        XCTAssertTrue(queue.enqueue(.pointer(buttonMask: 0, x: 30, y: 30)))
+        XCTAssertEqual(queue.count, SessionInputQueue.maximumPendingEvents)
+        XCTAssertEqual(queue.pending.last, .pointer(buttonMask: 0, x: 30, y: 30))
+    }
+
+    func testInputQueueBoundsRetainedPayloadBytesAndReleasesAccounting() {
+        var queue = SessionInputQueue()
+        let payload = Data(count: SessionInputQueue.maximumPendingPayloadBytes)
+
+        XCTAssertTrue(queue.enqueue(.fileTransfer(payload)))
+        XCTAssertFalse(queue.enqueue(.clipboard(.text("x"))))
+        XCTAssertEqual(queue.pendingPayloadBytes, payload.count)
+
+        XCTAssertEqual(queue.dequeue(), .fileTransfer(payload))
+        XCTAssertEqual(queue.pendingPayloadBytes, 0)
+        XCTAssertTrue(queue.enqueue(.clipboard(.text("x"))))
+    }
+
     @MainActor
     func testCoordinatePassthrough() {
         var events: [(UInt8, UInt16, UInt16)] = []
@@ -3704,6 +3772,209 @@ final class TouchInputHandlerTests: XCTestCase {
         XCTAssertEqual(events[1].2, UInt16.max)
         XCTAssertEqual(events[2].1, 1920)
         XCTAssertEqual(events[2].2, 1080)
+    }
+}
+
+final class NativeTouchLifecycleTests: XCTestCase {
+    private let displays: [UInt32: CGRect] = [
+        1: CGRect(x: 0, y: 0, width: 100, height: 80),
+        2: CGRect(x: 100, y: 0, width: 200, height: 120),
+    ]
+
+    func testCoordinateMapperChoosesTheContainingDisplayAndNormalizesLocally() {
+        let target = NativeTouchCoordinateMapper.target(
+            x: 150,
+            y: 60,
+            regions: displays,
+            order: [1, 2])
+
+        XCTAssertEqual(target?.displayID, 2)
+        XCTAssertEqual(
+            NativeTouchCoordinateMapper.normalizedPoint(x: 150, y: 60, in: target!.bounds),
+            NativeTouchCoordinateMapper.Coordinate(x: 16_466, y: 33_042))
+    }
+
+    func testCoordinateMapperReachesAxisMaximumAtLastPixelAndHandlesOnePixelDisplays() {
+        let fullSize = NativeTouchCoordinateMapper.normalizedPoint(
+            x: 99,
+            y: 79,
+            in: CGRect(x: 0, y: 0, width: 100, height: 80))
+        let onePixel = NativeTouchCoordinateMapper.normalizedPoint(
+            x: 0,
+            y: 0,
+            in: CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        XCTAssertEqual(fullSize, NativeTouchCoordinateMapper.Coordinate(x: .max, y: .max))
+        XCTAssertEqual(onePixel, NativeTouchCoordinateMapper.Coordinate(x: 0, y: 0))
+    }
+
+    func testEndedAndCancelledContactsAlwaysProduceAnEmptyReleaseSnapshot() {
+        for endingPhase in [AppleHIDTouchPhase.ended, .cancelled] {
+            var lifecycle = NativeTouchLifecycle()
+            let began = lifecycle.transition(
+                id: 7,
+                phase: .began,
+                x: 50,
+                y: 40,
+                regions: displays,
+                order: [1, 2])
+            let ended = lifecycle.transition(
+                id: 7,
+                phase: endingPhase,
+                x: 55,
+                y: 45,
+                regions: displays,
+                order: [1, 2])
+
+            XCTAssertEqual(began.map(\.contacts.count), [1])
+            XCTAssertEqual(ended.map(\.contacts.count), [1, 0])
+            XCTAssertEqual(ended.last?.contacts, [])
+            XCTAssertFalse(lifecycle.hasActiveContacts)
+        }
+    }
+
+    func testNativeTouchMovesStayCoalescibleButLifecycleBoundariesDoNot() {
+        var lifecycle = NativeTouchLifecycle()
+        let began = lifecycle.transition(
+            id: 7,
+            phase: .began,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+        XCTAssertEqual(began.count, 1)
+        XCTAssertFalse(began[0].isCoalescible)
+
+        let intermediate = lifecycle.transition(
+            id: 7,
+            phase: .moved,
+            x: 55,
+            y: 45,
+            regions: displays,
+            order: [1, 2])
+        let latest = lifecycle.transition(
+            id: 7,
+            phase: .moved,
+            x: 60,
+            y: 50,
+            regions: displays,
+            order: [1, 2])
+
+        XCTAssertEqual(intermediate.count, 1)
+        XCTAssertTrue(intermediate[0].isCoalescible)
+        XCTAssertEqual(latest.count, 1)
+        XCTAssertTrue(latest[0].isCoalescible)
+
+        let ended = lifecycle.transition(
+            id: 7,
+            phase: .ended,
+            x: 60,
+            y: 50,
+            regions: displays,
+            order: [1, 2])
+        XCTAssertEqual(ended.map(\.contacts.count), [1, 0])
+        XCTAssertTrue(ended.allSatisfy { !$0.isCoalescible })
+    }
+
+    func testCancellingAllContactsProducesCancellationAndReleaseSnapshots() {
+        var lifecycle = NativeTouchLifecycle()
+        _ = lifecycle.transition(
+            id: 7,
+            phase: .began,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+
+        let cancellation = lifecycle.cancelAll()
+
+        XCTAssertEqual(cancellation.count, 2)
+        XCTAssertEqual(cancellation.first?.contacts.first?.isCancelled, true)
+        XCTAssertEqual(cancellation.last?.contacts, [])
+        XCTAssertFalse(lifecycle.hasActiveContacts)
+    }
+
+    func testEndingOneOfSeveralContactsKeepsTheOthersActiveOnTheOriginalDisplay() {
+        var lifecycle = NativeTouchLifecycle()
+        _ = lifecycle.transition(
+            id: 1,
+            phase: .began,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+        _ = lifecycle.transition(
+            id: 2,
+            phase: .began,
+            x: 150,
+            y: 60,
+            regions: displays,
+            order: [1, 2])
+
+        let ending = lifecycle.transition(
+            id: 1,
+            phase: .ended,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+
+        XCTAssertEqual(ending.map(\.contacts.count), [2, 1])
+        XCTAssertEqual(ending.map(\.displayID), [1, 1])
+        XCTAssertEqual(ending.last?.contacts.first?.slot, 1)
+        XCTAssertTrue(lifecycle.hasActiveContacts)
+    }
+
+    func testWrappedContactIdentitySkipsIdentityStillInUse() {
+        var lifecycle = NativeTouchLifecycle()
+        _ = lifecycle.transition(
+            id: 1,
+            phase: .began,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+
+        for id in 2...255 {
+            _ = lifecycle.transition(
+                id: Int64(id),
+                phase: .began,
+                x: 50,
+                y: 40,
+                regions: displays,
+                order: [1, 2])
+            _ = lifecycle.transition(
+                id: Int64(id),
+                phase: .ended,
+                x: 50,
+                y: 40,
+                regions: displays,
+                order: [1, 2])
+        }
+
+        let wrapped = lifecycle.transition(
+            id: 256,
+            phase: .began,
+            x: 50,
+            y: 40,
+            regions: displays,
+            order: [1, 2])
+
+        XCTAssertEqual(Set(wrapped.first?.contacts.map(\.identity) ?? []), [1, 2])
+    }
+
+    func testDeliveryStateRetainsDisplayUntilQueuedTerminalReportIsDelivered() {
+        var delivery = NativeTouchDeliveryState()
+        delivery.record(displayID: 4, hasActiveContacts: true)
+
+        let fallbackRelease = delivery.releaseReports()
+
+        XCTAssertEqual(fallbackRelease.map(\.displayID), [4])
+        XCTAssertEqual(fallbackRelease.first?.contacts, [])
+        XCTAssertEqual(delivery.activeDisplayIDs, [4])
+
+        delivery.record(displayID: 4, hasActiveContacts: false)
+        XCTAssertTrue(delivery.releaseReports().isEmpty)
     }
 }
 

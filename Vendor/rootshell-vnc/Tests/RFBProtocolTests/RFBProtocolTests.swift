@@ -66,6 +66,10 @@ final class AppleServerCapabilitiesTests: XCTestCase {
                 AppleServerCapabilities.preciseScrollCommand),
             true)
         XCTAssertEqual(
+            capabilities?.supportsServerCommand(
+                AppleServerCapabilities.hidTouchCommand),
+            false)
+        XCTAssertEqual(
             String(
                 data: AppleServerCapabilities.desktopNameData(
                     fromServerInitNameField: field),

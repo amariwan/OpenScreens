@@ -18,6 +18,9 @@ enum SessionInputEvent: Sendable, Equatable {
     case pointer(buttonMask: UInt8, x: UInt16, y: UInt16)
     case scroll(AppleScrollEvent)
     case gesture(AppleGestureEvent)
+    case appleHIDTouch(
+        report: AppleHIDTouchReport,
+        coalescible: Bool)
     case clipboard(ClipboardContent)
     /// A prebuilt file-transfer message kept in order with pointer input.
     case fileTransfer(Data)
@@ -28,15 +31,22 @@ enum SessionInputEvent: Sendable, Equatable {
 }
 
 struct SessionInputQueue: Sendable {
+    static let maximumPendingEvents = 512
+    static let maximumPendingPayloadBytes = 16 * 1024 * 1024
+
     private(set) var pending: [SessionInputEvent] = []
+    private(set) var pendingPayloadBytes = 0
 
     var count: Int { pending.count }
     var isEmpty: Bool { pending.isEmpty }
 
-    mutating func enqueue(_ event: SessionInputEvent) {
+    /// Returns `false` when preserving the ordered event would exceed the
+    /// queue limit. The owning session must terminate the transport because
+    /// dropping a key or contact transition could leave remote input held.
+    @discardableResult
+    mutating func enqueue(_ event: SessionInputEvent) -> Bool {
         guard let last = pending.last else {
-            pending.append(event)
-            return
+            return append(event)
         }
 
         switch (last, event) {
@@ -50,32 +60,43 @@ struct SessionInputQueue: Sendable {
             if pending.count >= 2,
                case .pointer(let previousMask, _, _) = pending[pending.count - 2],
                previousMask == newMask {
-                pending[pending.count - 1] = .pointer(
+                return replaceLast(with: .pointer(
                     buttonMask: newMask,
                     x: newX,
-                    y: newY)
+                    y: newY))
             } else {
-                pending.append(event)
+                return append(event)
             }
 
         case let (.scroll(lastScroll), .scroll(newScroll)):
             if let merged = lastScroll.mergingQueuedContinuousSample(newScroll) {
-                pending[pending.count - 1] = .scroll(merged)
+                return replaceLast(with: .scroll(merged))
             } else {
-                pending.append(event)
+                return append(event)
             }
 
+        case let (
+            .appleHIDTouch(lastReport, true),
+            .appleHIDTouch(newReport, true)
+        ) where !lastReport.contacts.isEmpty
+            && !newReport.contacts.isEmpty
+            && lastReport.displayID == newReport.displayID:
+            return replaceLast(with: event)
+
         default:
-            // Key transitions, button transitions, scroll lifecycle boundaries,
+            // Key transitions, button transitions, touch lifecycle boundaries,
+            // scroll lifecycle boundaries,
             // and clipboard and curtain messages are ordering barriers and are
             // never merged.
-            pending.append(event)
+            return append(event)
         }
     }
 
     mutating func dequeue() -> SessionInputEvent? {
         guard !pending.isEmpty else { return nil }
-        return pending.removeFirst()
+        let event = pending.removeFirst()
+        pendingPayloadBytes -= event.retainedPayloadByteCount
+        return event
     }
 
     func peek() -> SessionInputEvent? {
@@ -84,6 +105,49 @@ struct SessionInputQueue: Sendable {
 
     mutating func removeAll() {
         pending.removeAll(keepingCapacity: true)
+        pendingPayloadBytes = 0
+    }
+
+    private mutating func append(_ event: SessionInputEvent) -> Bool {
+        let byteCount = event.retainedPayloadByteCount
+        guard pending.count < Self.maximumPendingEvents,
+              byteCount <= Self.maximumPendingPayloadBytes - pendingPayloadBytes else {
+            return false
+        }
+        pending.append(event)
+        pendingPayloadBytes += byteCount
+        return true
+    }
+
+    private mutating func replaceLast(with event: SessionInputEvent) -> Bool {
+        let previousByteCount = pending[pending.count - 1].retainedPayloadByteCount
+        let byteCount = event.retainedPayloadByteCount
+        let bytesWithoutLast = pendingPayloadBytes - previousByteCount
+        guard byteCount <= Self.maximumPendingPayloadBytes - bytesWithoutLast else {
+            return false
+        }
+        pending[pending.count - 1] = event
+        pendingPayloadBytes = bytesWithoutLast + byteCount
+        return true
+    }
+}
+
+private extension SessionInputEvent {
+    var retainedPayloadByteCount: Int {
+        switch self {
+        case .appleHIDTouch:
+            return 20 + AppleHIDTouchReport.reportByteCount
+        case .fileTransfer(let message):
+            return message.count
+        case .clipboard(let content):
+            return content.byteCount
+        case .curtain(_, let message):
+            return message.utf8.count
+        case .keyboardInputSource(let identifier):
+            return identifier.utf8.count
+        default:
+            return 0
+        }
     }
 }
 

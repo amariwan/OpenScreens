@@ -250,8 +250,9 @@ public final class HEVCDecoder: @unchecked Sendable {
                 callbacks.frame(presentationBuffer, presentationTimeStamp, tag)
             },
             decompressionOutputRefCon: nil)
-        outputCallback.decompressionOutputRefCon = callbackStorage.map(
-            UnsafeMutableRawPointer.init)
+        outputCallback.decompressionOutputRefCon = callbackStorage.map {
+            UnsafeMutableRawPointer($0)
+        }
 
         let forceSoftware = ProcessInfo.processInfo.environment[
             "ROOTSHELL_VNC_FORCE_SOFTWARE_HEVC"] == "1"
@@ -292,11 +293,13 @@ public final class HEVCDecoder: @unchecked Sendable {
         // hardware that only supports 4:2:0), VideoToolbox silently falls back to
         // a CPU decoder — which is the single biggest CPU cost to look for.
         var raw: CFTypeRef?
-        let propertyStatus = VTSessionCopyProperty(
-            newSession,
-            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-            allocator: kCFAllocatorDefault,
-            valueOut: &raw)
+        let propertyStatus = withUnsafeMutablePointer(to: &raw) { rawPointer in
+            VTSessionCopyProperty(
+                newSession,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: UnsafeMutableRawPointer(rawPointer))
+        }
         let hardware = propertyStatus == noErr ? raw as? Bool : nil
         Self.noteDecoder(usesHardware: hardware)
         let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)

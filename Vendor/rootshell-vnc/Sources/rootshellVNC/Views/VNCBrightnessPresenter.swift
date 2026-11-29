@@ -3,6 +3,7 @@ import CoreImage
 import CoreVideo
 import IOSurface
 import QuartzCore
+import RFBProtocol
 
 /// Runtime gate for the modern per-layer EDR APIs. Keep every reference to
 /// iOS/macOS 26 symbols inside the guarded helpers so the package remains safe
@@ -52,26 +53,6 @@ enum VNCBrightnessCapability {
 final class VNCBrightnessPresenter {
     let layer = CALayer()
 
-    private static let kernelSource = #"""
-        kernel vec4 vncBrightness(__sample color, float gain) {
-            if (gain <= 1.0) {
-                return color;
-            }
-
-            float alpha = color.a;
-            vec3 base = color.rgb / max(alpha, 0.0001);
-            float brightness = max(base.r, max(base.g, base.b));
-            float highlightWeight = smoothstep(0.18, 0.82, brightness);
-            float appliedGain = mix(1.0, gain, highlightWeight);
-            vec3 boosted = color.rgb * appliedGain;
-
-            float amount = 1.0 + (appliedGain - 1.0) * 0.5;
-            float outputLuma = dot(boosted, vec3(0.2126, 0.7152, 0.0722));
-            boosted = max(mix(vec3(outputLuma), boosted, amount), vec3(0.0));
-            return vec4(boosted, alpha);
-        }
-        """#
-
     private let extendedColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
     private let sourceColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private lazy var context = CIContext(options: [
@@ -79,7 +60,43 @@ final class VNCBrightnessPresenter {
         .workingColorSpace: extendedColorSpace,
         .workingFormat: CIFormat.RGBAh,
     ])
-    private lazy var kernel = CIColorKernel(source: Self.kernelSource)
+    private lazy var kernel: CIColorKernel? = {
+        do {
+            return try Self.makeKernel()
+        } catch {
+            VNCLogger.rendering.error(
+                "Core Image brightness kernel unavailable: \(error.localizedDescription)")
+            return nil
+        }
+    }()
+
+    private static func makeKernel() throws -> CIColorKernel {
+        guard let sourceURL = Bundle.module.url(
+            forResource: "VNCBrightness",
+            withExtension: "metal") else {
+            throw KernelError.sourceMissing
+        }
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let kernels = try CIKernel.kernels(withMetalString: source)
+        guard let kernel = kernels.first as? CIColorKernel else {
+            throw KernelError.functionMissing
+        }
+        return kernel
+    }
+
+    private enum KernelError: LocalizedError {
+        case sourceMissing
+        case functionMissing
+
+        var errorDescription: String? {
+            switch self {
+            case .sourceMissing:
+                "The packaged VNCBrightness.metal resource is missing."
+            case .functionMissing:
+                "The vncBrightness color kernel could not be loaded."
+            }
+        }
+    }
 
     private var latestSource: CIImage?
     private var requestedGain = 1.0

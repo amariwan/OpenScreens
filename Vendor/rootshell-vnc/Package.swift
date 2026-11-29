@@ -63,7 +63,10 @@ let package = Package(
         .target(
             name: "rootshellVNC",
             dependencies: ["RFBProtocol", "RFBTransport", "RFBRendering"],
-            resources: [.process("Resources")],
+            resources: [
+                .process("Resources/Localizable.xcstrings"),
+                .copy("Resources/VNCBrightness.metal"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
 

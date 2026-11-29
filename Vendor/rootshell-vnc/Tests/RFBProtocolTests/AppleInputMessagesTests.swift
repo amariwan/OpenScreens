@@ -97,6 +97,45 @@ final class AppleKeyboardInputSourceTests: XCTestCase {
     }
 }
 
+final class AppleHIDTouchReportTests: XCTestCase {
+    func testSerializesAppleDigitizerReportAndLittleEndianEnvelope() {
+        let message = AppleHIDTouchReport(
+            displayID: 0x1234_5678,
+            contacts: [AppleHIDTouchContact(
+                slot: 2, identity: 7, x: 0x1234, y: 0xabcd)]).wireBytes()
+
+        XCTAssertEqual(message.count, 78)
+        XCTAssertEqual(Array(message[0..<6]), [0x26, 0, 0x4a, 0, 1, 0])
+        XCTAssertEqual(Array(message[14..<20]), [0x78, 0x56, 0x34, 0x12, 0x3a, 0])
+        XCTAssertEqual(Array(message[20..<31]), [9, 1, 5, 0xc2, 0x34, 0x12, 0xcd, 0xab, 0, 0, 0])
+        XCTAssertEqual(message[62], 7) // identity slot 2 at report offset 40
+    }
+
+    func testCancellationSetsThePerRecordCancelBit() {
+        let message = AppleHIDTouchReport(
+            displayID: 1,
+            contacts: [AppleHIDTouchContact(
+                slot: 0, identity: 1, x: 0, y: 0, isCancelled: true)]).wireBytes()
+
+        XCTAssertEqual(message[76] & 0x40, 0x40) // report bit 454
+        XCTAssertEqual(message[23] & 0xc0, 0)
+    }
+
+    func testIgnoresOutOfRangeAndDuplicateSlots() {
+        let message = AppleHIDTouchReport(
+            displayID: 1,
+            contacts: [
+                AppleHIDTouchContact(slot: 9, identity: 9, x: 9, y: 9),
+                AppleHIDTouchContact(slot: 1, identity: 1, x: 1, y: 1),
+                AppleHIDTouchContact(slot: 1, identity: 2, x: 2, y: 2),
+            ]).wireBytes()
+
+        XCTAssertEqual(message[21], 1)
+        XCTAssertEqual(message[23], 0xc1)
+        XCTAssertEqual(message[61], 1)
+    }
+}
+
 final class AppleStateChangeTests: XCTestCase {
     private func message(_ code: UInt16) -> Data {
         Data([0x14, 0, 0, 4, 0, 1, UInt8(code >> 8), UInt8(code & 0xff)])

@@ -14,6 +14,9 @@ public struct AppleServerCapabilities: Sendable, Equatable {
     /// pointer wheel-button events instead.
     public static let preciseScrollCommand = AppleScrollEvent.messageType
 
+    /// Apple HID digitizer reports carrying native touchscreen contacts.
+    public static let hidTouchCommand = AppleHIDTouchReport.messageType
+
     /// Virtual-display configuration command used by Dynamic Resolution.
     public static let displayConfigurationCommand =
         AppleDisplayConfiguration.messageType

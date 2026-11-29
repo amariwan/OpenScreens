@@ -833,6 +833,17 @@ public final class VNCSession {
     /// Structured command support advertised by an Apple RFB 3.889 server;
     /// nil for regular RFB servers.
     public private(set) var serverCapabilities: AppleServerCapabilities?
+    /// The server's latest reported console routing state. Unknown until an
+    /// Apple DisplayInfo2 session-state record arrives.
+    public private(set) var remoteSessionOnConsole: Bool?
+
+    /// True only when the authenticated Apple server advertises native HID
+    /// digitizer reports in its negotiated command bitmap.
+    public var supportsNativeTouchInput: Bool {
+        serverCapabilities?.supportsServerCommand(
+            AppleServerCapabilities.hidTouchCommand) == true
+            && remoteSessionOnConsole == true
+    }
 
     /// Whether the negotiated server uses Apple's modifier-keysym convention,
     /// in which `Alt_L`/`Alt_R` mean Command and `Meta_L`/`Meta_R` mean Option
@@ -860,6 +871,8 @@ public final class VNCSession {
     private var remoteDisplayRegionByID: [UInt32: CGRect] = [:]
     @ObservationIgnored
     private var remoteDisplayRegionOrder: [UInt32] = []
+    @ObservationIgnored private var nativeTouchLifecycle = NativeTouchLifecycle()
+    @ObservationIgnored private var nativeTouchDeliveryState = NativeTouchDeliveryState()
 
     /// The remote cursor shape from the Cursor pseudo-encoding, adopted by
     /// the local system pointer. Nil when the server has not sent a shape
@@ -868,6 +881,12 @@ public final class VNCSession {
     /// Distinguishes a pointer the server has not described yet from one
     /// it deliberately hid; `remoteCursor` is nil in both cases.
     public private(set) var remoteCursorPresence: RemoteCursorPresence = .undescribed
+    /// Advances whenever the server reports a cursor shape or visibility change.
+    public private(set) var remoteCursorRevision: UInt64 = 0
+
+    /// Reverse-engineered Apple secure-event-input metadata. This protects
+    /// local visual analysis; it does not indicate remote text-field focus.
+    public private(set) var remoteSecureInputActive = false
 
     /// Who draws the pointer on the connection that is open right now.
     ///
@@ -1057,6 +1076,12 @@ public final class VNCSession {
     private var videoStreamManager: VideoStreamManager?
     private var secondaryVideoStreamManager: VideoStreamManager?
     @ObservationIgnored
+    private let videoFrameGenerationGate = VideoFrameGenerationGate()
+    @ObservationIgnored
+    private let secondaryVideoFrameGenerationGate = VideoFrameGenerationGate()
+    @ObservationIgnored
+    private var videoFrameSessionGeneration: UInt64 = 0
+    @ObservationIgnored
     private var remoteAudioPlayer: AppleRemoteAudioPlayer?
     @ObservationIgnored
     private var appleMediaPlaybackSynchronizer: AppleMediaPlaybackSynchronizer?
@@ -1097,7 +1122,11 @@ public final class VNCSession {
     @ObservationIgnored
     private var inputGeneration: UInt64 = 0
     @ObservationIgnored
+    private var transportGeneration: UInt64 = 0
+    @ObservationIgnored
     private var inputQueue = SessionInputQueue()
+    @ObservationIgnored
+    private var inputQueueFailed = false
     private let diagnostics = ConnectionDiagnostics()
     private let logger = VNCLogger(category: "Session")
     /// GPU renderer for the high-performance HEVC screen bands. The
@@ -1325,6 +1354,7 @@ public final class VNCSession {
         guard connectionState.canConnect else {
             throw VNCError.alreadyConnected
         }
+        transportGeneration &+= 1
 
         // Belt-and-braces: the configuration self-heals this combination in
         // its property observers, so reaching this guard means a bug upstream.
@@ -1334,6 +1364,7 @@ public final class VNCSession {
                 String(localized: "High Performance mode requires a direct network connection and is unavailable over a tunneled transport.", bundle: .module))
         }
 
+        inputQueueFailed = false
         invalidateInputQueue()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -1360,6 +1391,7 @@ public final class VNCSession {
         currentImage = nil
         remoteCursor = nil
         remoteCursorPresence = .undescribed
+        remoteSecureInputActive = false
         negotiatedCursorRendering = nil
         isHighPerformanceMode = false
         supportsRemoteClipboardRequest = false
@@ -1368,6 +1400,7 @@ public final class VNCSession {
         resetCurtainState()
         negotiatedContentEncryption = nil
         serverCapabilities = nil
+        remoteSessionOnConsole = nil
         activeVideoDisplayCount = 1
         remoteDisplayRegions = []
         remoteDisplayRegionByID = [:]
@@ -1421,13 +1454,19 @@ public final class VNCSession {
     /// Cancels all active tasks, closes the transport, and resets the session
     /// state. Safe to call even when not connected.
     public func disconnect() {
-        guard connectionState != .idle && connectionState != .disconnected else { return }
+        guard connectionState != .idle,
+              connectionState != .disconnected,
+              connectionState != .disconnecting else { return }
 
         intentionallyDisconnected = true
         reconnectTask?.cancel()
         reconnectTask = nil
         connectionState = .disconnecting
         logger.info("Disconnecting")
+        videoFrameSessionGeneration &+= 1
+        let generation = transportGeneration
+        let pendingInputTask = inputTask
+        let touchReleaseReports = nativeTouchReleaseReports()
 
         // Cancel background tasks
         eventTask?.cancel()
@@ -1437,22 +1476,54 @@ public final class VNCSession {
         lastRequestedClientDisplaySize = nil
         invalidateInputQueue()
 
-        // Close the transport
         if let transport = transportSession {
-            Task {
-                await transport.disconnect()
+            let forcedCloseTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
+                }
+                guard let self,
+                      self.transportGeneration == generation,
+                      self.connectionState == .disconnecting else { return }
+                Task { await transport.disconnect() }
+                guard self.transportGeneration == generation,
+                      self.connectionState == .disconnecting else { return }
+                self.nativeTouchDeliveryState.reset()
+                self.connectionState = .disconnected
             }
+            Task { [weak self] in
+                await pendingInputTask?.value
+                guard let self,
+                      self.transportGeneration == generation,
+                      self.connectionState == .disconnecting else { return }
+                await self.sendNativeTouchReleaseReports(
+                    touchReleaseReports,
+                    through: transport,
+                    generation: generation)
+                Task { await transport.disconnect() }
+                forcedCloseTask.cancel()
+                guard self.transportGeneration == generation,
+                      self.connectionState == .disconnecting else { return }
+                self.nativeTouchDeliveryState.reset()
+                self.connectionState = .disconnected
+            }
+        } else {
+            connectionState = .disconnected
         }
         transportSession = nil
         activeCredentials = nil
         resetAppleLoginPromptState()
 
         // Clear rendering state
+        videoFrameGenerationGate.invalidate()
+        secondaryVideoFrameGenerationGate.invalidate()
         framebuffer = nil
         renderer = nil
         currentImage = nil
         remoteCursor = nil
         remoteCursorPresence = .undescribed
+        remoteSecureInputActive = false
         negotiatedCursorRendering = nil
         isHighPerformanceMode = false
         supportsRemoteClipboardRequest = false
@@ -1461,6 +1532,7 @@ public final class VNCSession {
         resetCurtainState()
         negotiatedContentEncryption = nil
         serverCapabilities = nil
+        remoteSessionOnConsole = nil
         activeVideoDisplayCount = 1
         remoteDisplayRegions = []
         remoteDisplayRegionByID = [:]
@@ -1477,7 +1549,6 @@ public final class VNCSession {
         appleMediaPlaybackSynchronizer = nil
 
         connectionPhaseDescription = nil
-        connectionState = .disconnected
     }
 
     /// Immediately retry after automatic recovery has exhausted its attempts.
@@ -1612,7 +1683,7 @@ public final class VNCSession {
                 enqueueInput(event)
             case .pointer(let buttonMask, let x, let y):
                 sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
-            case .scroll, .gesture, .clipboard, .fileTransfer, .clipboardRequest,
+            case .scroll, .gesture, .appleHIDTouch, .clipboard, .fileTransfer, .clipboardRequest,
                  .sharedClipboard, .curtain, .keyboardInputSource:
                 assertionFailure("Unexpected event in login password sequence")
             }
@@ -1733,6 +1804,55 @@ public final class VNCSession {
         }
 
         enqueueInput(.pointer(buttonMask: buttonMask, x: x, y: y))
+    }
+
+    /// Sends direct finger contact phases as display-scoped native HID reports.
+    public func sendNativeTouch(id: Int64, phase: AppleHIDTouchPhase, x: UInt16, y: UInt16) {
+        let touchRegions = NativeTouchCoordinateMapper.normalizedRegions(
+            remoteDisplayRegionByID,
+            order: remoteDisplayRegionOrder,
+            displayCount: configuration.displayCount,
+            framebufferSize: CGSize(width: framebufferWidth, height: framebufferHeight))
+        let isRelease = phase == .ended || phase == .cancelled
+        guard connectionState.isConnected, transportSession != nil else {
+            guard isRelease else { return }
+            _ = nativeTouchLifecycle.transition(
+                id: id,
+                phase: phase,
+                x: Int(x),
+                y: Int(y),
+                regions: touchRegions,
+                order: remoteDisplayRegionOrder)
+            return
+        }
+        guard supportsNativeTouchInput
+                || (isRelease && nativeTouchLifecycle.contains(contact: id))
+        else { return }
+        let snapshots = nativeTouchLifecycle.transition(
+            id: id,
+            phase: phase,
+            x: Int(x),
+            y: Int(y),
+            regions: touchRegions,
+            order: remoteDisplayRegionOrder)
+        for snapshot in snapshots {
+            let report = AppleHIDTouchReport(
+                displayID: snapshot.displayID,
+                contacts: snapshot.contacts)
+            enqueueInput(.appleHIDTouch(
+                report: report,
+                coalescible: snapshot.isCoalescible))
+        }
+    }
+
+    private func cancelNativeTouchesForTopologyChange() {
+        for snapshot in nativeTouchLifecycle.cancelAll() {
+            enqueueInput(.appleHIDTouch(
+                report: AppleHIDTouchReport(
+                    displayID: snapshot.displayID,
+                    contacts: snapshot.contacts),
+                coalescible: false))
+        }
     }
 
     /// Send one continuous scroll sample. Apple servers that advertise precise
@@ -1989,6 +2109,16 @@ public final class VNCSession {
         // desktop view keeps it current for window changes and device rotation.
         let displayTargetChanged = preparedClientDisplaySize != requested
         preparedClientDisplaySize = requested
+#if DEBUG
+        if displayTargetChanged {
+            logger.debug(
+                "[SCALING] client-display target viewPoints=\(viewSize) "
+                    + "displayScale=\(displayScale) "
+                    + "remotePoints=\(requested.pointWidth)x\(requested.pointHeight) "
+                    + "remotePixels=\(requested.pixelWidth)x\(requested.pixelHeight) "
+                    + "currentFramebuffer=\(framebufferWidth)x\(framebufferHeight)")
+        }
+#endif
 
         if displayTargetChanged,
            isHighPerformanceMode || loginPasswordSendGate.isPending {
@@ -2024,7 +2154,9 @@ public final class VNCSession {
                     pointHeight: requested.pointHeight)
                 self.logger.info(
                     "Client-sized display \(requested.pixelWidth)x"
-                        + "\(requested.pixelHeight): \(String(describing: disposition))")
+                        + "\(requested.pixelHeight) pixels "
+                        + "(\(requested.pointWidth)x\(requested.pointHeight) points): "
+                        + "\(String(describing: disposition))")
             } catch is CancellationError {
                 return
             } catch {
@@ -2227,6 +2359,9 @@ public final class VNCSession {
             noteAppleServerProtocolObserved()
             handleAppleRemoteSessionState(state)
 
+        case .keyboardInputSource(let metadata):
+            remoteSecureInputActive = metadata.isSecureInputActive
+
         case .appleStateChange(let change):
             if change.code == AppleStateChange.localUserClosedConnection {
                 logger.info("The session was ended at the remote computer")
@@ -2395,15 +2530,21 @@ public final class VNCSession {
 
     func updateRemoteDisplayRegions(_ screens: [RFBScreenLayout]) async {
         guard !screens.isEmpty else { return }
-        remoteDisplayRegionByID.removeAll(keepingCapacity: true)
-        remoteDisplayRegionOrder = screens.map(\.id)
-        remoteDisplayRegions = screens.map {
+        var regionsByID: [UInt32: CGRect] = [:]
+        let order = screens.map(\.id)
+        let regions = screens.map {
             let region = CGRect(
                 x: Int($0.x), y: Int($0.y),
                 width: Int($0.width), height: Int($0.height))
-            remoteDisplayRegionByID[$0.id] = region
+            regionsByID[$0.id] = region
             return region
         }
+        if regionsByID != remoteDisplayRegionByID || order != remoteDisplayRegionOrder {
+            cancelNativeTouchesForTopologyChange()
+        }
+        remoteDisplayRegionByID = regionsByID
+        remoteDisplayRegionOrder = order
+        remoteDisplayRegions = regions
         await installDeferredFramebufferFromRemoteDisplayLayoutIfPossible()
         applyDiscoveredRemoteMediaGeometry()
     }
@@ -2412,18 +2553,24 @@ public final class VNCSession {
         _ displays: [AppleDisplayInfo]
     ) async {
         guard !displays.isEmpty else { return }
-        remoteDisplayRegionByID.removeAll(keepingCapacity: true)
-        remoteDisplayRegionOrder = displays.map(\.displayIndex)
-        remoteDisplayRegions = displays.compactMap { display in
+        var regionsByID: [UInt32: CGRect] = [:]
+        let order = displays.map(\.displayIndex)
+        let regions: [CGRect] = displays.compactMap { display -> CGRect? in
             guard display.width > 0, display.height > 0 else { return nil }
             let region = CGRect(
                 x: Int(display.originX),
                 y: Int(display.originY),
                 width: Int(display.width),
                 height: Int(display.height))
-            remoteDisplayRegionByID[display.displayIndex] = region
+            regionsByID[display.displayIndex] = region
             return region
         }
+        if regionsByID != remoteDisplayRegionByID || order != remoteDisplayRegionOrder {
+            cancelNativeTouchesForTopologyChange()
+        }
+        remoteDisplayRegionByID = regionsByID
+        remoteDisplayRegionOrder = order
+        remoteDisplayRegions = regions
         await installDeferredFramebufferFromRemoteDisplayLayoutIfPossible()
         applyDiscoveredRemoteMediaGeometry()
     }
@@ -2716,9 +2863,11 @@ public final class VNCSession {
         }
         switch result.cursorUpdate {
         case .shape(let cursor):
+            remoteCursorRevision &+= 1
             remoteCursor = cursor
             remoteCursorPresence = .described
         case .hidden:
+            remoteCursorRevision &+= 1
             remoteCursor = nil
             remoteCursorPresence = .hidden
         case nil:
@@ -2768,14 +2917,35 @@ public final class VNCSession {
     private func applyDesktopResizeMetadata(
         width: UInt16,
         height: UInt16,
-        mediaDisplaySizeOverride: (width: Int, height: Int)? = nil
+        mediaDisplaySizeOverride: (width: Int, height: Int)? = nil,
+        frameGeneration: VideoFrameGeneration? = nil
     ) async {
         let newWidth = Int(width)
         let newHeight = Int(height)
         guard newWidth > 0, newHeight > 0 else { return }
+#if DEBUG
+        logger.debug(
+            "[SCALING] framebuffer-geometry incoming=\(newWidth)x\(newHeight) "
+                + "current=\(framebufferWidth)x\(framebufferHeight) "
+                + "displayRegions=\(remoteDisplayRegions) "
+                + "generation=\(String(describing: frameGeneration))")
+#endif
+        if let frameGeneration,
+           videoFrameGenerationGate.performIfCurrent(
+               frameGeneration,
+               operation: { true }) != true {
+            return
+        }
         let geometryChanged = await applyStandardFramebufferGeometry(
             width: width,
-            height: height)
+            height: height,
+            frameGeneration: frameGeneration)
+        if let frameGeneration,
+           videoFrameGenerationGate.performIfCurrent(
+               frameGeneration,
+               operation: { true }) != true {
+            return
+        }
         guard geometryChanged || mediaDisplaySizeOverride != nil else { return }
 
         func mediaDisplaySize(at index: Int) -> (width: Int, height: Int) {
@@ -2807,26 +2977,44 @@ public final class VNCSession {
             return (width, newHeight)
         }
         let primarySize = mediaDisplaySize(at: 0)
-        videoBandRenderer.setScreenSize(
-            width: primarySize.width,
-            height: primarySize.height)
-        if activeVideoDisplayCount > 1 {
-            let secondarySize = mediaDisplaySize(at: 1)
-            secondaryVideoBandRenderer.setScreenSize(
-                width: secondarySize.width,
-                height: secondarySize.height)
+        let updateRenderers = {
+            self.videoBandRenderer.setScreenSize(
+                width: primarySize.width,
+                height: primarySize.height)
+            if self.activeVideoDisplayCount > 1 {
+                let secondarySize = mediaDisplaySize(at: 1)
+                self.secondaryVideoBandRenderer.setScreenSize(
+                    width: secondarySize.width,
+                    height: secondarySize.height)
+            }
+        }
+        if let frameGeneration {
+            guard videoFrameGenerationGate.performIfCurrent(
+                frameGeneration,
+                operation: updateRenderers) != nil else { return }
+        } else {
+            updateRenderers()
         }
 
         if let manager = videoStreamManager {
             let secondaryManager = secondaryVideoStreamManager
             let secondarySize = mediaDisplaySize(at: 1)
-            mediaQueue.async {
+            let updateManagerGeometry: @Sendable () -> Void = {
                 manager.updateFrameGeometry(
                     width: primarySize.width,
                     height: primarySize.height)
                 secondaryManager?.updateFrameGeometry(
                     width: secondarySize.width,
                     height: secondarySize.height)
+            }
+            if let frameGeneration {
+                mediaQueue.async {
+                    self.videoFrameGenerationGate.performIfCurrent(
+                        frameGeneration,
+                        operation: updateManagerGeometry)
+                }
+            } else {
+                mediaQueue.async(execute: updateManagerGeometry)
             }
         }
     }
@@ -2838,7 +3026,8 @@ public final class VNCSession {
     @discardableResult
     private func applyStandardFramebufferGeometry(
         width: UInt16,
-        height: UInt16
+        height: UInt16,
+        frameGeneration: VideoFrameGeneration? = nil
     ) async -> Bool {
         let newWidth = Int(width)
         let newHeight = Int(height)
@@ -2850,48 +3039,80 @@ public final class VNCSession {
         let sequence = standardFramebufferGeometrySequence
         let presentationGeneration = framebufferPresentationGeneration
         let existingRenderer = renderer
+        let generationGate = videoFrameGenerationGate
         // Must match what the transport sent in SetPixelFormat — decoding
         // with the server's pre-negotiation format would corrupt every rect.
         let pixelFormat = configuration.effectivePixelFormat
-        let installation: (Framebuffer, FramebufferRenderer)? =
-            await withCheckedContinuation { continuation in
+        let (isCurrentGeneration, installation): (
+            Bool,
+            (Framebuffer, FramebufferRenderer)?
+        ) = await withCheckedContinuation { continuation in
                 framebufferRenderQueue.async {
-                    if let existingRenderer {
-                        existingRenderer.handleDesktopResize(
-                            width: width,
-                            height: height)
-                        continuation.resume(returning: nil)
-                    } else {
+                    let prepareInstallation = {
+                        () -> (Framebuffer, FramebufferRenderer)? in
+                        if let existingRenderer {
+                            existingRenderer.handleDesktopResize(
+                                width: width,
+                                height: height)
+                            return nil
+                        }
                         let framebuffer = Framebuffer(
                             width: newWidth,
                             height: newHeight,
                             pixelFormat: pixelFormat)
-                        continuation.resume(returning: (
+                        return (
                             framebuffer,
                             FramebufferRenderer(
                                 framebuffer: framebuffer,
-                                pixelFormat: pixelFormat)))
+                                pixelFormat: pixelFormat))
+                    }
+                    if let frameGeneration {
+                        guard let installation = generationGate.performIfCurrent(
+                            frameGeneration,
+                            operation: prepareInstallation) else {
+                            continuation.resume(returning: (false, nil))
+                            return
+                        }
+                        continuation.resume(returning: (true, installation))
+                    } else {
+                        continuation.resume(returning: (true, prepareInstallation()))
                     }
                 }
             }
+        guard isCurrentGeneration else { return false }
+        if let frameGeneration {
+            guard generationGate.performIfCurrent(
+                frameGeneration,
+                operation: { true }) == true else { return false }
+        }
         guard sequence == standardFramebufferGeometrySequence,
               presentationGeneration == framebufferPresentationGeneration else {
             return false
         }
-        if let installation {
-            guard renderer == nil else { return false }
-            framebuffer = installation.0
-            renderer = installation.1
-            logger.info("Installed framebuffer at \(newWidth)x\(newHeight)")
-        } else {
-            guard renderer === existingRenderer else { return false }
+        let commitGeometry = {
+            if let installation {
+                guard self.renderer == nil else { return false }
+                self.framebuffer = installation.0
+                self.renderer = installation.1
+                self.logger.info("Installed framebuffer at \(newWidth)x\(newHeight)")
+            } else {
+                guard self.renderer === existingRenderer else { return false }
+            }
+            if geometryChanged {
+                self.logger.info(
+                    "Applying desktop resize \(self.framebufferWidth)x"
+                        + "\(self.framebufferHeight) -> \(newWidth)x\(newHeight)")
+                self.framebufferWidth = newWidth
+                self.framebufferHeight = newHeight
+            }
+            return true
         }
-        if geometryChanged {
-            logger.info(
-                "Applying desktop resize \(framebufferWidth)x\(framebufferHeight) "
-                    + "-> \(newWidth)x\(newHeight)")
-            framebufferWidth = newWidth
-            framebufferHeight = newHeight
+        if let frameGeneration {
+            guard generationGate.performIfCurrent(
+                frameGeneration,
+                operation: commitGeometry) == true else { return false }
+        } else {
+            guard commitGeometry() else { return false }
         }
         return geometryChanged
     }
@@ -2909,20 +3130,93 @@ public final class VNCSession {
     /// input-coordinate bounds in high-performance mode.
     private func applyMediaStreamGeometry(
         _ geometry: VideoFrameGeometry,
+        frameGeneration: VideoFrameGeneration,
         from manager: VideoStreamManager
     ) async {
-        guard videoStreamManager === manager else { return }
-        guard manager.currentMediaGeneration == geometry.mediaGeneration else { return }
-        guard geometry.mediaGeneration >= appliedMediaGeometryGeneration else { return }
+        guard videoStreamManager === manager else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=manager-replaced "
+                    + "streamGeneration=\(geometry.streamGeneration) "
+                    + "mediaGeneration=\(geometry.mediaGeneration)")
+#endif
+            return
+        }
+        guard manager.decodeProgress.streamGeneration == geometry.streamGeneration else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=stale-stream "
+                    + "incomingStream=\(geometry.streamGeneration) "
+                    + "currentStream=\(manager.decodeProgress.streamGeneration) "
+                    + "mediaGeneration=\(geometry.mediaGeneration)")
+#endif
+            return
+        }
+        guard manager.currentMediaGeneration == geometry.mediaGeneration else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=stale-media "
+                    + "incomingMedia=\(geometry.mediaGeneration) "
+                    + "currentMedia=\(manager.currentMediaGeneration) "
+                    + "streamGeneration=\(geometry.streamGeneration)")
+#endif
+            return
+        }
+        guard videoFrameGenerationGate.performIfCurrent(
+            frameGeneration,
+            operation: { true }) == true else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=generation-gate "
+                    + "frameGeneration=\(frameGeneration) "
+                    + "incomingPixels=\(geometry.width)x\(geometry.height)")
+#endif
+            return
+        }
+        guard geometry.mediaGeneration >= appliedMediaGeometryGeneration else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=older-than-applied "
+                    + "incomingMedia=\(geometry.mediaGeneration) "
+                    + "appliedMedia=\(appliedMediaGeometryGeneration)")
+#endif
+            return
+        }
         guard geometry.width > 0, geometry.height > 0,
               geometry.width <= Int(UInt16.max),
-              geometry.height <= Int(UInt16.max) else { return }
+              geometry.height <= Int(UInt16.max) else {
+#if DEBUG
+            logger.debug(
+                "[SCALING] dropped media geometry reason=invalid-size "
+                    + "incomingPixels=\(geometry.width)x\(geometry.height)")
+#endif
+            return
+        }
 
+#if DEBUG
+        logger.debug(
+            "[SCALING] applying decoded geometry codedPixels=\(geometry.width)x\(geometry.height) "
+                + "framebuffer=\(framebufferWidth)x\(framebufferHeight) "
+                + "displayRegions=\(remoteDisplayRegions) "
+                + "streamGeneration=\(geometry.streamGeneration) "
+                + "mediaGeneration=\(geometry.mediaGeneration)")
+#endif
         appliedMediaGeometryGeneration = geometry.mediaGeneration
-        await applyAcceptedMediaStreamGeometry(geometry)
+        await applyAcceptedMediaStreamGeometry(
+            geometry,
+            frameGeneration: frameGeneration)
     }
 
-    func applyAcceptedMediaStreamGeometry(_ geometry: VideoFrameGeometry) async {
+    func applyAcceptedMediaStreamGeometry(
+        _ geometry: VideoFrameGeometry,
+        frameGeneration: VideoFrameGeneration? = nil
+    ) async {
+        if let frameGeneration,
+           videoFrameGenerationGate.performIfCurrent(
+               frameGeneration,
+               operation: { true }) != true {
+            return
+        }
         guard geometry.width > 0, geometry.height > 0,
               geometry.width <= Int(UInt16.max),
               geometry.height <= Int(UInt16.max) else { return }
@@ -2940,15 +3234,20 @@ public final class VNCSession {
             let height = Int(union.height)
             guard width > 0, height > 0,
                   width <= Int(UInt16.max), height <= Int(UInt16.max) else { return }
-            videoBandRenderer.setScreenSize(width: width, height: height)
+            applyVideoRendererGeometry(
+                width: width,
+                height: height,
+                frameGeneration: frameGeneration)
             await applyStandardFramebufferGeometry(
                 width: UInt16(width),
-                height: UInt16(height))
+                height: UInt16(height),
+                frameGeneration: frameGeneration)
             return
         }
-        videoBandRenderer.setScreenSize(
+        applyVideoRendererGeometry(
             width: geometry.width,
-            height: geometry.height)
+            height: geometry.height,
+            frameGeneration: frameGeneration)
 
         // A physical multi-display session can contain unequal monitors. Its
         // server layout remains authoritative for the aggregate canvas; the
@@ -2960,15 +3259,45 @@ public final class VNCSession {
         let aggregateWidth = geometry.width * activeVideoDisplayCount
         guard aggregateWidth <= Int(UInt16.max) else { return }
 
+#if DEBUG
+        logger.debug(
+            "[SCALING] applying HEVC media geometry "
+                + "framebufferPixels=\(aggregateWidth)x\(geometry.height) "
+                + "codecPixels=\(geometry.width)x\(geometry.height) "
+                + "activeDisplays=\(activeVideoDisplayCount) "
+                + "streamGeneration=\(geometry.streamGeneration) "
+                + "mediaGeneration=\(geometry.mediaGeneration)")
+#endif
         logger.info(
             "Applying HEVC media geometry \(aggregateWidth)x\(geometry.height) "
                 + "generation=\(geometry.mediaGeneration)")
+        if let frameGeneration,
+           videoFrameGenerationGate.performIfCurrent(
+               frameGeneration,
+               operation: { true }) != true {
+            return
+        }
         await applyDesktopResizeMetadata(
             width: UInt16(aggregateWidth),
             height: UInt16(geometry.height),
             mediaDisplaySizeOverride: (
                 width: geometry.width,
-                height: geometry.height))
+                height: geometry.height),
+            frameGeneration: frameGeneration)
+    }
+
+    private func applyVideoRendererGeometry(
+        width: Int,
+        height: Int,
+        frameGeneration: VideoFrameGeneration?
+    ) {
+        guard let frameGeneration else {
+            videoBandRenderer.setScreenSize(width: width, height: height)
+            return
+        }
+        videoFrameGenerationGate.performIfCurrent(frameGeneration) {
+            videoBandRenderer.setScreenSize(width: width, height: height)
+        }
     }
 
     private func handleError(_ error: VNCProtocolError) {
@@ -3025,6 +3354,7 @@ public final class VNCSession {
     // MARK: - Private: Helpers
 
     private func cleanupTransport(clearCredentials: Bool) {
+        videoFrameSessionGeneration &+= 1
         eventTask?.cancel()
         eventTask = nil
         remoteDisplayResizeTask?.cancel()
@@ -3054,15 +3384,22 @@ public final class VNCSession {
         resetCurtainState()
         negotiatedContentEncryption = nil
         serverCapabilities = nil
+        remoteSessionOnConsole = nil
         activeVideoDisplayCount = 1
         remoteDisplayRegions = []
         remoteDisplayRegionByID = [:]
         remoteDisplayRegionOrder = []
+        // Once the transport is gone, the client cannot send a terminal HID
+        // report. The server's disconnect cleanup is outside this client.
+        nativeTouchDeliveryState.reset()
         remoteCursor = nil
         remoteCursorPresence = .undescribed
+        remoteSecureInputActive = false
         negotiatedCursorRendering = nil
         diagnostics.isHighPerformanceMode = false
 
+        videoFrameGenerationGate.invalidate()
+        secondaryVideoFrameGenerationGate.invalidate()
         videoStreamManager?.stopStream()
         videoStreamManager = nil
         secondaryVideoStreamManager?.stopStream()
@@ -3093,6 +3430,10 @@ public final class VNCSession {
         _ state: AppleRemoteSessionState
     ) {
         lastSessionStateAnnouncementNanos = DispatchTime.now().uptimeNanoseconds
+        if remoteSessionOnConsole == true && !state.onConsole {
+            cancelNativeTouchesForTopologyChange()
+        }
+        remoteSessionOnConsole = state.onConsole
         applyCurtainState(state)
         let promptEnabled =
             configuration.promptForLoginPasswordAtLoginWindow
@@ -3953,6 +4294,8 @@ public final class VNCSession {
     }
 
     private func establishTransport(credentials: VNCCredentials) async throws {
+        transportGeneration &+= 1
+        let generation = transportGeneration
         // A custom transport is built fresh here for every attempt: the
         // reconnect loop lands on this path per retry, and the provider
         // contract requires a usable tunnel each time.
@@ -3961,6 +4304,11 @@ public final class VNCSession {
             customConnection = try await provider(credentials.host, credentials.port)
         } else {
             customConnection = nil
+        }
+        guard generation == transportGeneration,
+              !intentionallyDisconnected,
+              !Task.isCancelled else {
+            throw CancellationError()
         }
         // Read the pointer choice once, here, and publish the same value the
         // transport negotiates from. The configuration is mutable while a
@@ -3989,15 +4337,39 @@ public final class VNCSession {
             serverKeyValidationHandler: configuration.serverKeyValidationHandler,
             requiresServerIdentity: configuration.requiresServerIdentity)
         negotiatedCursorRendering = cursorRendering
+        inputQueueFailed = false
         transportSession = transport
 
         if configuration.displaySizingMode == .matchClient,
            let preparedClientDisplaySize {
+#if DEBUG
+            logger.debug(
+                "[SCALING] initial client-display request "
+                    + "remotePoints=\(preparedClientDisplaySize.pointWidth)x"
+                    + "\(preparedClientDisplaySize.pointHeight) "
+                    + "remotePixels=\(preparedClientDisplaySize.pixelWidth)x"
+                    + "\(preparedClientDisplaySize.pixelHeight)")
+#endif
+#if DEBUG
+            let disposition = try await transport.requestRemoteDisplaySize(
+                pixelWidth: preparedClientDisplaySize.pixelWidth,
+                pixelHeight: preparedClientDisplaySize.pixelHeight,
+                pointWidth: preparedClientDisplaySize.pointWidth,
+                pointHeight: preparedClientDisplaySize.pointHeight)
+            logger.debug(
+                "[SCALING] initial client-display disposition "
+                    + "pixels=\(preparedClientDisplaySize.pixelWidth)x"
+                    + "\(preparedClientDisplaySize.pixelHeight) "
+                    + "points=\(preparedClientDisplaySize.pointWidth)x"
+                    + "\(preparedClientDisplaySize.pointHeight) "
+                    + "result=\(String(describing: disposition))")
+#else
             _ = try await transport.requestRemoteDisplaySize(
                 pixelWidth: preparedClientDisplaySize.pixelWidth,
                 pixelHeight: preparedClientDisplaySize.pixelHeight,
                 pointWidth: preparedClientDisplaySize.pointWidth,
                 pointHeight: preparedClientDisplaySize.pointHeight)
+#endif
         }
         if let wantedStandardDesktopSize {
             try await transport.requestStandardDesktopSize(
@@ -4146,11 +4518,82 @@ public final class VNCSession {
     /// and queued continuous-scroll samples are coalesced while button/key and
     /// gesture lifecycle transitions remain exact.
     private func enqueueInput(_ event: SessionInputEvent) {
-        guard connectionState.isConnected,
+        guard !inputQueueFailed,
+              connectionState.isConnected,
               let transport = transportSession else { return }
 
-        inputQueue.enqueue(event)
+        guard inputQueue.enqueue(event) else {
+            inputQueueFailed = true
+            logger.error("Ordered input queue exceeded its limit; terminating the session")
+            invalidateInputQueue()
+            Task { [weak self, weak transport] in
+                guard let self,
+                      let transport,
+                      self.transportSession === transport else { return }
+                await transport.terminateFromSessionConsumer(
+                    .ioError("The ordered input queue exceeded its safety limit."),
+                    origin: "ordered input queue overflow")
+            }
+            return
+        }
         startInputPumpIfNeeded(transport: transport)
+    }
+
+    private func terminateInputPump(
+        after error: Error,
+        transport: TransportSession
+    ) async {
+        inputQueueFailed = true
+        inputQueue.removeAll()
+        let protocolError = error as? VNCProtocolError
+            ?? .ioError(error.localizedDescription)
+        logger.error("Ordered input send failed: \(protocolError.localizedDescription)")
+        await transport.terminateFromSessionConsumer(
+            protocolError,
+            origin: "ordered input pump send failure")
+    }
+
+    private func nativeTouchReleaseReports() -> [NativeTouchReportSnapshot] {
+        nativeTouchLifecycle.cancelAll()
+    }
+
+    private func sendNativeTouchReleaseReports(
+        _ reports: [NativeTouchReportSnapshot],
+        through transport: TransportSession,
+        generation: UInt64? = nil
+    ) async {
+        for report in reports {
+            if let generation, generation != transportGeneration { return }
+            do {
+                try await transport.sendAppleHIDTouchReport(
+                    AppleHIDTouchReport(
+                        displayID: report.displayID,
+                        contacts: report.contacts))
+                if let generation, generation != transportGeneration { return }
+                nativeTouchDeliveryState.record(
+                    displayID: report.displayID,
+                    hasActiveContacts: !report.contacts.isEmpty)
+            } catch {
+                logger.warning("Failed to release native touch: \(error.localizedDescription)")
+            }
+        }
+
+        // The UI lifecycle may already have ended and removed a contact while
+        // its terminal reports were still queued. Release every display the
+        // server has actually seen after the input pump has drained its write.
+        for report in nativeTouchDeliveryState.releaseReports() {
+            do {
+                try await transport.sendAppleHIDTouchReport(
+                    AppleHIDTouchReport(
+                        displayID: report.displayID,
+                        contacts: []))
+                nativeTouchDeliveryState.record(
+                    displayID: report.displayID,
+                    hasActiveContacts: false)
+            } catch {
+                logger.warning("Failed to release native touch: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func startInputPumpIfNeeded(transport: TransportSession) {
@@ -4176,14 +4619,46 @@ public final class VNCSession {
                         _ = self.inputQueue.dequeue()
                         batch.append(batchable)
                     }
-                    try? await transport.sendInputEvents(batch)
+                    do {
+                        try await transport.sendInputEvents(batch)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        await self.terminateInputPump(after: error, transport: transport)
+                        return
+                    }
                 case .pause(let nanoseconds):
                     try? await Task.sleep(
                         for: .nanoseconds(Int64(clamping: nanoseconds)))
                 case .scroll(let event):
-                    try? await transport.sendScrollEvent(event)
+                    do {
+                        try await transport.sendScrollEvent(event)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        await self.terminateInputPump(after: error, transport: transport)
+                        return
+                    }
                 case .gesture(let event):
-                    try? await transport.sendGestureEvent(event)
+                    do {
+                        try await transport.sendGestureEvent(event)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        await self.terminateInputPump(after: error, transport: transport)
+                        return
+                    }
+                case .appleHIDTouch(
+                    let report,
+                    _
+                ):
+                    do {
+                        try await transport.sendAppleHIDTouchReport(report)
+                        self.nativeTouchDeliveryState.record(
+                            displayID: report.displayID,
+                            hasActiveContacts: !report.contacts.isEmpty)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        await self.terminateInputPump(after: error, transport: transport)
+                        return
+                    }
                 case .clipboard(let content):
                     do {
                         try await transport.sendClipboard(content)
@@ -4328,7 +4803,7 @@ public final class VNCSession {
             return .physicalKey(downFlag: downFlag, key: keysym, keyCode: keyCode)
         case .pointer(let buttonMask, let x, let y):
             return .pointer(buttonMask: buttonMask, x: x, y: y)
-        case .pause, .scroll, .gesture, .clipboard, .fileTransfer, .clipboardRequest,
+        case .pause, .scroll, .gesture, .appleHIDTouch, .clipboard, .fileTransfer, .clipboardRequest,
              .sharedClipboard, .curtain, .keyboardInputSource:
             return nil
         }
@@ -4339,6 +4814,7 @@ public final class VNCSession {
         inputTask?.cancel()
         inputTask = nil
         inputQueue.removeAll()
+        nativeTouchLifecycle.reset()
     }
 
     #if canImport(UIKit)
@@ -4479,8 +4955,12 @@ public final class VNCSession {
     }
 
     private func startVideoStream(offer: AppleMediaStreamOffer) async {
+        videoFrameSessionGeneration &+= 1
+        let frameSessionGeneration = videoFrameSessionGeneration
         let manager = videoStreamManager ?? VideoStreamManager()
         videoStreamManager = manager
+        videoFrameGenerationGate.invalidate()
+        secondaryVideoFrameGenerationGate.invalidate()
         videoBandRenderer.reset()
         secondaryVideoBandRenderer.reset()
 
@@ -4544,6 +5024,7 @@ public final class VNCSession {
         let height = primarySize.height
         let initialTileCount = await transportSession?.currentAppleMediaTilesPerFrame
             ?? Int(AppleMediaVideoMode.negotiatedTilesPerFrame)
+        guard videoFrameSessionGeneration == frameSessionGeneration else { return }
         videoBandRenderer.setScreenSize(width: width, height: height)
         videoBandRenderer.configureExpectedBandCount(initialTileCount)
 
@@ -4556,29 +5037,50 @@ public final class VNCSession {
         // under main-thread load intermediate frames are simply superseded.
         let coalescer = BandFrameCoalescer(
             renderer: renderer,
-            expectedSourceCount: initialTileCount)
+            expectedSourceCount: initialTileCount,
+            generationGate: videoFrameGenerationGate)
         // Diagnostic tap: with ROOTSHELL_VNC_FRAME_OUT_DIR set, periodically
         // save the EXACT decoded buffers handed to the renderer, so decode
         // output and on-screen result can be compared for the same session.
         let frameDumper = DiagnosticFrameDumper.fromEnvironment()
         let decodedBands = DecodedBandTracker()
         let sourceFrames = videoSourceFrames
-        let callback: VideoStreamManager.FrameCallback = { pixelBuffer, ssrc in
+        let callback: VideoStreamManager.GenerationFrameCallback = {
+            pixelBuffer, ssrc, decoderGeneration in
+            let frameGeneration = VideoFrameGeneration(
+                sessionGeneration: frameSessionGeneration,
+                streamGeneration: decoderGeneration.streamGeneration,
+                mediaGeneration: decoderGeneration.mediaGeneration)
+            guard coalescer.submit(
+                ssrc: ssrc,
+                pixelBuffer: pixelBuffer,
+                frameGeneration: frameGeneration) else { return }
             frameDumper?.maybeDump(pixelBuffer, ssrc: ssrc)
-            decodedBands.record(ssrc)
+            decodedBands.record(ssrc, frameGeneration: frameGeneration)
             sourceFrames.record(ssrc, display: 0)
-            coalescer.submit(ssrc: ssrc, pixelBuffer: pixelBuffer)
         }
 
         appliedMediaGeometryGeneration = 1
         manager.onFrameGeometryChange = { [weak self, weak manager] geometry in
             guard let manager else { return }
+            let frameGeneration = VideoFrameGeneration(
+                sessionGeneration: frameSessionGeneration,
+                streamGeneration: geometry.streamGeneration,
+                mediaGeneration: geometry.mediaGeneration)
             Task { @MainActor [weak self, weak manager] in
                 guard let self, let manager else { return }
-                await self.applyMediaStreamGeometry(geometry, from: manager)
+                guard self.videoFrameGenerationGate.performIfCurrent(
+                    frameGeneration,
+                    operation: { true }) == true else { return }
+                await self.applyMediaStreamGeometry(
+                    geometry,
+                    frameGeneration: frameGeneration,
+                    from: manager)
             }
         }
 
+        videoFrameGenerationGate.invalidate()
+        secondaryVideoFrameGenerationGate.invalidate()
         manager.startStream(
             streamID: offer.streamID,
             width: width,
@@ -4589,8 +5091,18 @@ public final class VNCSession {
             usesDecodingOrderNumbers:
                 initialTileCount > 1,
             numberOfTiles: initialTileCount,
-            frameCallback: callback
+            generationFrameCallback: callback
         )
+        let primaryStreamGeneration = manager.decodeProgress.streamGeneration
+        let startingMediaGeneration = manager.currentMediaGeneration
+        let primaryFrameGeneration = VideoFrameGeneration(
+            sessionGeneration: frameSessionGeneration,
+            streamGeneration: primaryStreamGeneration,
+            mediaGeneration: startingMediaGeneration)
+        coalescer.beginStreamGeneration(
+            primaryFrameGeneration,
+            expectedSourceCount: initialTileCount)
+        decodedBands.beginGeneration(primaryFrameGeneration)
 
         let secondaryManager: VideoStreamManager?
         let secondaryCoalescer: BandFrameCoalescer?
@@ -4605,14 +5117,27 @@ public final class VNCSession {
             secondaryVideoBandRenderer.configureExpectedBandCount(initialTileCount)
             let secondCoalescer = BandFrameCoalescer(
                 renderer: secondaryVideoBandRenderer,
-                expectedSourceCount: initialTileCount)
+                expectedSourceCount: initialTileCount,
+                generationGate: secondaryVideoFrameGenerationGate)
             let secondDecodedBands = DecodedBandTracker()
-            secondManager.onFrameGeometryChange = { [weak self] geometry in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.secondaryVideoBandRenderer.setScreenSize(
-                        width: geometry.width,
-                        height: geometry.height)
+            secondManager.onFrameGeometryChange = { [weak self, weak secondManager] geometry in
+                guard let secondManager else { return }
+                let frameGeneration = VideoFrameGeneration(
+                    sessionGeneration: frameSessionGeneration,
+                    streamGeneration: geometry.streamGeneration,
+                    mediaGeneration: geometry.mediaGeneration)
+                Task { @MainActor [weak self, weak secondManager] in
+                    guard let self, let secondManager,
+                          self.secondaryVideoStreamManager === secondManager,
+                          secondManager.decodeProgress.streamGeneration
+                            == geometry.streamGeneration,
+                          secondManager.currentMediaGeneration == geometry.mediaGeneration
+                    else { return }
+                    self.secondaryVideoFrameGenerationGate.performIfCurrent(frameGeneration) {
+                        self.secondaryVideoBandRenderer.setScreenSize(
+                            width: geometry.width,
+                            height: geometry.height)
+                    }
                 }
             }
             secondManager.startStream(
@@ -4621,11 +5146,26 @@ public final class VNCSession {
                 height: secondSize.height,
                 usesDecodingOrderNumbers: initialTileCount > 1,
                 numberOfTiles: initialTileCount
-            ) { pixelBuffer, ssrc in
-                secondDecodedBands.record(ssrc)
+            ) { pixelBuffer, ssrc, decoderGeneration in
+                let frameGeneration = VideoFrameGeneration(
+                    sessionGeneration: frameSessionGeneration,
+                    streamGeneration: decoderGeneration.streamGeneration,
+                    mediaGeneration: decoderGeneration.mediaGeneration)
+                guard secondCoalescer.submit(
+                    ssrc: ssrc,
+                    pixelBuffer: pixelBuffer,
+                    frameGeneration: frameGeneration) else { return }
+                secondDecodedBands.record(ssrc, frameGeneration: frameGeneration)
                 sourceFrames.record(ssrc, display: 1)
-                secondCoalescer.submit(ssrc: ssrc, pixelBuffer: pixelBuffer)
             }
+            let secondFrameGeneration = VideoFrameGeneration(
+                sessionGeneration: frameSessionGeneration,
+                streamGeneration: secondManager.decodeProgress.streamGeneration,
+                mediaGeneration: secondManager.currentMediaGeneration)
+            secondCoalescer.beginStreamGeneration(
+                secondFrameGeneration,
+                expectedSourceCount: initialTileCount)
+            secondDecodedBands.beginGeneration(secondFrameGeneration)
             secondaryManager = secondManager
             secondaryCoalescer = secondCoalescer
             secondaryDecodedBands = secondDecodedBands
@@ -4637,13 +5177,12 @@ public final class VNCSession {
             secondaryDecodedBands = nil
         }
 
-        let streamGeneration = manager.decodeProgress.streamGeneration
+        let streamGeneration = primaryStreamGeneration
         // Ownership takes two counters, not one. A replacement stream bumps
         // `streamGeneration`; an in-session renegotiation arrives through the
         // generation sink, which bumps only `mediaGeneration` and starts its
         // own per-generation watchdog. Checking `streamGeneration` alone lets
         // this watchdog act on a stream that a successor already owns.
-        let startingMediaGeneration = manager.currentMediaGeneration
         let recoveryCoordinator = MediaRecoveryCoordinator()
 
         // Startup liveness watchdog. Recovery stays in the negotiated media
@@ -4664,7 +5203,7 @@ public final class VNCSession {
                     // source count includes every negotiated display, so use
                     // this display's negotiated band count here.
                     let sources = initialTileCount
-                    let decoded = decodedBands.count
+                    let decoded = decodedBands.count(for: primaryFrameGeneration)
                     lastStatus = (decoded, sources)
                     if sources > 0 && decoded >= sources {
                         if firAttempts > 0 {
@@ -4741,7 +5280,8 @@ public final class VNCSession {
                         // IRAP inside the current generation, in which case
                         // the bands simply start decoding and there is
                         // nothing left to escalate.
-                        if lastStatus.sources > 0, decodedBands.count >= lastStatus.sources {
+                        if lastStatus.sources > 0,
+                           decodedBands.count(for: primaryFrameGeneration) >= lastStatus.sources {
                             log.info(
                                 "Dead-band watchdog: recovered after a media "
                                     + "stream re-request")
@@ -5024,37 +5564,120 @@ public final class VNCSession {
                     session?.noteAppleMediaGenerationTransitionForLoginSend()
                 }
             }
+            let generationGate = videoFrameGenerationGate
+            let secondaryGenerationGate = secondaryVideoFrameGenerationGate
+#if DEBUG
+            let generationLogger = logger
+#endif
             if let playbackSynchronizer {
                 await transport.setAppleMediaSenderClockSink {
-                    [weak playbackSynchronizer] mapping in
+                    [weak playbackSynchronizer, generationGate] mapping in
+                    guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+                        return
+                    }
                     playbackSynchronizer?.noteSenderClock(mapping)
                 }
             } else {
                 await transport.setAppleMediaSenderClockSink(nil)
             }
+            guard videoFrameSessionGeneration == frameSessionGeneration else { return }
             await transport.setAppleMediaGenerationSink { generation, numberOfTiles in
+                let frameGeneration = VideoFrameGeneration(
+                    sessionGeneration: frameSessionGeneration,
+                    streamGeneration: streamGeneration,
+                    mediaGeneration: generation)
+                guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+#if DEBUG
+                    generationLogger.debug(
+                        "[SCALING] dropped media transition reason=stale-session "
+                            + "incoming=\(frameGeneration)")
+#endif
+                    return
+                }
+                guard sinkManager.markMediaGenerationPending(
+                    generation,
+                    expectedStreamGeneration: streamGeneration) else { return }
+                guard generationGate.advance(
+                    to: frameGeneration,
+                    onlyIfCurrentSession: frameSessionGeneration) else {
+#if DEBUG
+                    generationLogger.debug(
+                        "[SCALING] dropped media transition reason=generation-not-newer "
+                            + "incoming=\(frameGeneration)")
+#endif
+                    return
+                }
                 generationTransitionKick()
                 playbackSynchronizer?.reset()
                 videoPacketCoalescer.discardPending()
                 secondaryVideoPacketCoalescer?.discardPending()
+                let secondaryFrameGeneration: VideoFrameGeneration?
+                if let secondaryManager {
+                    let candidate = VideoFrameGeneration(
+                        sessionGeneration: frameSessionGeneration,
+                        streamGeneration: secondaryManager.decodeProgress.streamGeneration,
+                        mediaGeneration: generation)
+                    if secondaryManager.markMediaGenerationPending(
+                        generation,
+                        expectedStreamGeneration: candidate.streamGeneration) {
+                        secondaryFrameGeneration = candidate
+                    } else {
+                        secondaryFrameGeneration = nil
+                    }
+                } else {
+                    secondaryFrameGeneration = nil
+                }
+                if let secondaryFrameGeneration {
+#if DEBUG
+                    let didAdvance = secondaryGenerationGate.advance(
+                        to: secondaryFrameGeneration)
+                    if !didAdvance {
+                        generationLogger.debug(
+                            "[SCALING] dropped secondary media transition "
+                                + "reason=generation-not-newer "
+                                + "incoming=\(secondaryFrameGeneration)")
+                    }
+#else
+                    _ = secondaryGenerationGate.advance(to: secondaryFrameGeneration)
+#endif
+                } else {
+                    secondaryGenerationGate.invalidate()
+                }
                 queue.async {
+                    let trackerPrepared = generationGate.performIfCurrent(
+                        frameGeneration) {
+                            decodedBands.beginGeneration(frameGeneration)
+                            return true
+                        }
+                    guard trackerPrepared == true else { return }
                     sinkManager.prepareForStreamReconfiguration(
                         mediaGeneration: generation,
-                        numberOfTiles: numberOfTiles)
-                    decodedBands.reset()
+                        numberOfTiles: numberOfTiles,
+                        expectedStreamGeneration: streamGeneration)
                     generationCoalescer.beginStreamGeneration(
-                        generation,
+                        frameGeneration,
                         expectedSourceCount: numberOfTiles)
                     if let secondaryManager,
                        let secondaryCoalescer,
                        let secondaryDecodedBands {
-                        secondaryManager.prepareForStreamReconfiguration(
-                            mediaGeneration: generation,
-                            numberOfTiles: numberOfTiles)
-                        secondaryDecodedBands.reset()
-                        secondaryCoalescer.beginStreamGeneration(
-                            generation,
-                            expectedSourceCount: numberOfTiles)
+                        if let secondaryFrameGeneration {
+                            let secondaryTrackerPrepared = secondaryGenerationGate
+                                .performIfCurrent(secondaryFrameGeneration) {
+                                    secondaryDecodedBands.beginGeneration(
+                                        secondaryFrameGeneration)
+                                    return true
+                                }
+                            if secondaryTrackerPrepared == true {
+                                secondaryManager.prepareForStreamReconfiguration(
+                                    mediaGeneration: generation,
+                                    numberOfTiles: numberOfTiles,
+                                    expectedStreamGeneration:
+                                        secondaryFrameGeneration.streamGeneration)
+                                secondaryCoalescer.beginStreamGeneration(
+                                    secondaryFrameGeneration,
+                                    expectedSourceCount: numberOfTiles)
+                            }
+                        }
                     }
 
                     // The connection-level startup watchdog cannot validate a
@@ -5062,14 +5685,19 @@ public final class VNCSession {
                     // media. Require every new tile to decode before declaring
                     // this generation live, otherwise the atomic renderer can
                     // retain the old whole-screen frame forever.
-                    Task { [weak self, weak transport, weak sinkManager, recoveryCoordinator] in
+                    Task {
+                        [weak self = self,
+                         weak transport = transport,
+                         weak sinkManager = sinkManager,
+                         recoveryCoordinator] in
                         for attempt in 1...8 {
                             try? await Task.sleep(for: .seconds(1))
                             guard let transport,
                                   let manager = sinkManager,
                                   manager.isStreamActive,
+                                  manager.decodeProgress.streamGeneration == streamGeneration,
                                   manager.currentMediaGeneration == generation else { return }
-                            let decoded = decodedBands.count
+                            let decoded = decodedBands.count(for: frameGeneration)
                             if decoded >= numberOfTiles {
                                 if attempt > 1 {
                                     generationLog.info(
@@ -5105,8 +5733,9 @@ public final class VNCSession {
                         // it in-session. Reconnect with a gentler burst.
                         guard let manager = sinkManager,
                               manager.isStreamActive,
+                              manager.decodeProgress.streamGeneration == streamGeneration,
                               manager.currentMediaGeneration == generation else { return }
-                        let decoded = decodedBands.count
+                        let decoded = decodedBands.count(for: frameGeneration)
                         guard decoded < numberOfTiles else { return }
                         await MainActor.run { [weak self] in
                             self?.forceMediaBootstrapReconnect(
@@ -5122,27 +5751,48 @@ public final class VNCSession {
                 // repeated stream-offer path above intentionally does not.
                 sinkAudioPlayer?.reset()
             }
-            await transport.setAppleRemoteDisplaySizeSink { [weak self] width, height in
+            guard videoFrameSessionGeneration == frameSessionGeneration else { return }
+            await transport.setAppleRemoteDisplaySizeSink {
+                [weak self, generationGate] width, height in
+                guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+                    return
+                }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.videoFrameSessionGeneration == frameSessionGeneration,
+                          generationGate.isSessionCurrent(frameSessionGeneration) else {
+                        return
+                    }
                     self.acceptsDeferredAppleDisplayGeometry = false
                     await self.applyDesktopResizeMetadata(
                         width: width,
                         height: height)
                 }
             }
+            guard videoFrameSessionGeneration == frameSessionGeneration else { return }
             let settledSequencer = appleResizeSettledSequencer
             await transport.setAppleRemoteDisplayResizeSettledSink {
-                [weak self] settled in
+                [weak self, generationGate] settled in
+                guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+                    return
+                }
                 // Sequence on the emitting executor: the main-actor hops
                 // below carry no ordering of their own.
                 let sequence = settledSequencer.next()
                 Task { @MainActor [weak self] in
+                    guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+                        return
+                    }
                     self?.noteRemoteDisplayResizeSettled(
                         settled, sequence: sequence)
                 }
             }
-            await transport.setAppleMediaRoutedRTPSink { packet, displayIndex in
+            guard videoFrameSessionGeneration == frameSessionGeneration else { return }
+            await transport.setAppleMediaRoutedRTPSink {
+                [generationGate] packet, displayIndex in
+                guard generationGate.isSessionCurrent(frameSessionGeneration) else {
+                    return
+                }
                 if AppleRemoteAudioPlayer.canHandleRTPPacket(packet) {
                     sinkAudioPlayer?.enqueueRTPPacket(packet)
                 } else if displayIndex == 1,
@@ -5325,33 +5975,137 @@ public final class VideoSourceFrameCounter: @unchecked Sendable {
 /// frame; the dead-band watchdog compares this against the transport's count.
 final class DecodedBandTracker: @unchecked Sendable {
     private let lock = NSLock()
+    private var frameGeneration: VideoFrameGeneration?
     private var ssrcs: Set<UInt32> = []
     private var frames: UInt64 = 0
 
-    func record(_ ssrc: UInt32) {
+    func beginGeneration(_ frameGeneration: VideoFrameGeneration) {
         lock.lock()
-        ssrcs.insert(ssrc)
-        frames &+= 1
-        lock.unlock()
-    }
-
-    func reset() {
-        lock.lock()
+        self.frameGeneration = frameGeneration
         ssrcs.removeAll(keepingCapacity: true)
         frames = 0
         lock.unlock()
     }
 
-    var count: Int {
+    func record(_ ssrc: UInt32, frameGeneration: VideoFrameGeneration) {
+        lock.lock()
+        guard frameGeneration == self.frameGeneration else {
+            lock.unlock()
+            return
+        }
+        ssrcs.insert(ssrc)
+        frames &+= 1
+        lock.unlock()
+    }
+
+    func count(for frameGeneration: VideoFrameGeneration) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return ssrcs.count
+        return frameGeneration == self.frameGeneration ? ssrcs.count : 0
     }
 
     var frameCount: UInt64 {
         lock.lock()
         defer { lock.unlock() }
         return frames
+    }
+}
+
+/// Shared between every coalescer that can present through one VNCSession.
+/// Advancing it synchronously closes the window before queued media work and
+/// main-actor presentation hops adopt the replacement generation.
+final class VideoFrameGenerationGate: @unchecked Sendable {
+    /// Protects generation state and short frame-staging operations.
+    private let lock = NSLock()
+    /// Keeps a generation change from overtaking an in-progress presentation.
+    private let presentationLock = NSLock()
+    private var current: VideoFrameGeneration?
+    private var latest: VideoFrameGeneration?
+
+    @discardableResult
+    func advance(to generation: VideoFrameGeneration) -> Bool {
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
+        return advanceLocked(to: generation)
+    }
+
+    func advance(
+        to generation: VideoFrameGeneration,
+        onlyIfCurrentSession sessionGeneration: UInt64
+    ) -> Bool {
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
+        guard current?.sessionGeneration == sessionGeneration else { return false }
+        return advanceLocked(to: generation)
+    }
+
+    private func advanceLocked(to generation: VideoFrameGeneration) -> Bool {
+        if current == generation { return true }
+        if let latest, !Self.isNewer(generation, than: latest) { return false }
+        current = generation
+        latest = generation
+        return true
+    }
+
+    func invalidate() {
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
+        lock.lock()
+        current = nil
+        lock.unlock()
+    }
+
+    func isSessionCurrent(_ sessionGeneration: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return current?.sessionGeneration == sessionGeneration
+    }
+
+    private static func isNewer(
+        _ candidate: VideoFrameGeneration,
+        than previous: VideoFrameGeneration
+    ) -> Bool {
+        if candidate.sessionGeneration != previous.sessionGeneration {
+            return candidate.sessionGeneration > previous.sessionGeneration
+        }
+        if candidate.streamGeneration != previous.streamGeneration {
+            return candidate.streamGeneration > previous.streamGeneration
+        }
+        return candidate.mediaGeneration > previous.mediaGeneration
+    }
+
+    func performIfCurrent<T>(
+        _ generation: VideoFrameGeneration,
+        operation: () -> T
+    ) -> T? {
+        // Keep side effects ordered with generation changes.
+        // The closure must not re-enter the gate.
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
+        lock.lock()
+        guard current == generation else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+        return operation()
+    }
+
+    /// Stages decoder output without waiting for the main-thread presentation
+    /// commit. Generation changes remain serialized with commits through
+    /// `presentationLock`; this lock only protects the current-generation check.
+    func stageIfCurrent(
+        _ generation: VideoFrameGeneration,
+        operation: () -> Bool
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard current == generation else { return false }
+        return operation()
     }
 }
 
@@ -5528,7 +6282,6 @@ final class LatestLossSSRC: @unchecked Sendable {
 /// fallback may pair a dirty tile with the last displayed static surface.
 struct AtomicBandFrameAccumulator<Value> {
     let expectedSourceCount: Int
-    private var sources: Set<UInt32> = []
     private var latest: [UInt32: Value] = [:]
     private var pendingSources: Set<UInt32> = []
     /// Freeze a synchronized surface set as soon as every band has advanced.
@@ -5541,7 +6294,6 @@ struct AtomicBandFrameAccumulator<Value> {
     }
 
     mutating func submit(source: UInt32, value: Value) {
-        sources.insert(source)
         latest[source] = value
         pendingSources.insert(source)
         promoteSynchronizedFrameIfPossible()
@@ -5552,8 +6304,7 @@ struct AtomicBandFrameAccumulator<Value> {
     }
 
     var hasCompletePendingSnapshot: Bool {
-        sources.count == expectedSourceCount
-            && sources.allSatisfy { latest[$0] != nil }
+        latest.count == expectedSourceCount
             && !pendingSources.isEmpty
     }
 
@@ -5572,14 +6323,14 @@ struct AtomicBandFrameAccumulator<Value> {
             return nil
         }
         pendingSources.removeAll(keepingCapacity: true)
-        return latest.filter { sources.contains($0.key) }
+        return latest
     }
 
     private mutating func promoteSynchronizedFrameIfPossible() {
         guard synchronizedFrame == nil,
-              sources.count == expectedSourceCount,
+              latest.count == expectedSourceCount,
               pendingSources.count == expectedSourceCount else { return }
-        synchronizedFrame = latest.filter { sources.contains($0.key) }
+        synchronizedFrame = latest
         pendingSources.removeAll(keepingCapacity: true)
     }
 }
@@ -5687,11 +6438,12 @@ final class RenderCommitStats: @unchecked Sendable {
 /// deadline prevents a genuinely static/change-gated band from adding stalls.
 final class BandFrameCoalescer: @unchecked Sendable {
     private let lock = NSLock()
+    private let generationGate: VideoFrameGenerationGate
     private var accumulator = AtomicBandFrameAccumulator<CVPixelBuffer>(
         expectedSourceCount: Int(AppleMediaVideoMode.negotiatedTilesPerFrame))
     private var immediateHopScheduled = false
     private var fallbackHopScheduled = false
-    private var streamGeneration: UInt64 = 0
+    private var frameGeneration: VideoFrameGeneration?
     private let renderer: VideoBandLayerRenderer
     /// Half a 60 Hz refresh and roughly one 120 Hz refresh. Normally every
     /// moving band arrives first and is presented immediately; this deadline
@@ -5700,9 +6452,11 @@ final class BandFrameCoalescer: @unchecked Sendable {
 
     init(
         renderer: VideoBandLayerRenderer,
-        expectedSourceCount: Int = Int(AppleMediaVideoMode.negotiatedTilesPerFrame)
+        expectedSourceCount: Int = Int(AppleMediaVideoMode.negotiatedTilesPerFrame),
+        generationGate: VideoFrameGenerationGate
     ) {
         self.renderer = renderer
+        self.generationGate = generationGate
         accumulator = AtomicBandFrameAccumulator(
             expectedSourceCount: expectedSourceCount)
     }
@@ -5712,52 +6466,66 @@ final class BandFrameCoalescer: @unchecked Sendable {
     /// own main-thread hop. The renderer keeps showing its last committed
     /// surfaces until that first replacement frame exists.
     func beginStreamGeneration(
-        _ generation: UInt64,
+        _ generation: VideoFrameGeneration,
         expectedSourceCount: Int
     ) {
+        guard generationGate.advance(to: generation) else { return }
         lock.lock()
-        streamGeneration = generation
+        frameGeneration = generation
         accumulator = AtomicBandFrameAccumulator<CVPixelBuffer>(
             expectedSourceCount: expectedSourceCount)
         immediateHopScheduled = false
         fallbackHopScheduled = false
         lock.unlock()
 
-        DispatchQueue.main.async { [renderer] in
-            MainActor.assumeIsolated {
-                renderer.beginStreamGeneration(
-                    expectedBandCount: expectedSourceCount)
+        DispatchQueue.main.async { [renderer, generationGate] in
+            generationGate.performIfCurrent(generation) {
+                MainActor.assumeIsolated {
+                    renderer.beginStreamGeneration(
+                        expectedBandCount: expectedSourceCount)
+                }
             }
         }
     }
 
-    func submit(ssrc: UInt32, pixelBuffer: CVPixelBuffer) {
-        RenderCommitStats.shared?.noteFrameIn()
-        lock.lock()
-        accumulator.submit(source: ssrc, value: pixelBuffer)
-        let shouldScheduleImmediate = accumulator.hasSynchronizedFrame
-            && !immediateHopScheduled
-        let shouldScheduleFallback = accumulator.hasCompletePendingSnapshot
-            && !fallbackHopScheduled
-        let generation = streamGeneration
-        if shouldScheduleImmediate { immediateHopScheduled = true }
-        if shouldScheduleFallback { fallbackHopScheduled = true }
-        lock.unlock()
+    @discardableResult
+    func submit(
+        ssrc: UInt32,
+        pixelBuffer: CVPixelBuffer,
+        frameGeneration: VideoFrameGeneration
+    ) -> Bool {
+        generationGate.stageIfCurrent(frameGeneration) {
+            lock.lock()
+            guard frameGeneration == self.frameGeneration else {
+                lock.unlock()
+                return false
+            }
+            RenderCommitStats.shared?.noteFrameIn()
+            accumulator.submit(source: ssrc, value: pixelBuffer)
+            let shouldScheduleImmediate = accumulator.hasSynchronizedFrame
+                && !immediateHopScheduled
+            let shouldScheduleFallback = accumulator.hasCompletePendingSnapshot
+                && !fallbackHopScheduled
+            if shouldScheduleImmediate { immediateHopScheduled = true }
+            if shouldScheduleFallback { fallbackHopScheduled = true }
+            lock.unlock()
 
-        if shouldScheduleImmediate {
-            scheduleImmediateRendererHop(generation: generation)
-        }
-        if shouldScheduleFallback {
-            scheduleFallbackRendererHop(generation: generation)
+            if shouldScheduleImmediate {
+                scheduleImmediateRendererHop(generation: frameGeneration)
+            }
+            if shouldScheduleFallback {
+                scheduleFallbackRendererHop(generation: frameGeneration)
+            }
+            return true
         }
     }
 
-    private func scheduleImmediateRendererHop(generation: UInt64) {
+    private func scheduleImmediateRendererHop(generation: VideoFrameGeneration) {
         let scheduledNanos = DispatchTime.now().uptimeNanoseconds
         DispatchQueue.main.async { [self] in
             let hopLatency = DispatchTime.now().uptimeNanoseconds &- scheduledNanos
             lock.lock()
-            guard generation == streamGeneration else {
+            guard generation == frameGeneration else {
                 // This hop was queued by the retired media generation. Its
                 // accumulator was deliberately discarded; leave the new
                 // generation's scheduled-hop state untouched.
@@ -5773,15 +6541,11 @@ final class BandFrameCoalescer: @unchecked Sendable {
             if scheduleFallback { fallbackHopScheduled = true }
             lock.unlock()
             if let frames, !frames.isEmpty {
-                let started = DispatchTime.now().uptimeNanoseconds
-                MainActor.assumeIsolated {
-                    renderer.setBands(frames)
-                }
-                RenderCommitStats.shared?.noteCommit(
+                guard commit(
+                    frames,
+                    generation: generation,
                     immediate: true,
-                    bandCount: frames.count,
-                    hopLatencyNanos: hopLatency,
-                    setBandsNanos: DispatchTime.now().uptimeNanoseconds &- started)
+                    hopLatencyNanos: hopLatency) else { return }
             }
             if scheduleNext {
                 scheduleImmediateRendererHop(generation: generation)
@@ -5792,14 +6556,14 @@ final class BandFrameCoalescer: @unchecked Sendable {
         }
     }
 
-    private func scheduleFallbackRendererHop(generation: UInt64) {
+    private func scheduleFallbackRendererHop(generation: VideoFrameGeneration) {
         let deadlineNanos = DispatchTime.now().uptimeNanoseconds
             &+ UInt64(8_000_000)
         DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay) { [self] in
             let now = DispatchTime.now().uptimeNanoseconds
             let hopLatency = now > deadlineNanos ? now &- deadlineNanos : 0
             lock.lock()
-            guard generation == streamGeneration else {
+            guard generation == frameGeneration else {
                 lock.unlock()
                 return
             }
@@ -5807,15 +6571,34 @@ final class BandFrameCoalescer: @unchecked Sendable {
             fallbackHopScheduled = false
             lock.unlock()
             guard let frames, !frames.isEmpty else { return }
-            let started = DispatchTime.now().uptimeNanoseconds
+            _ = commit(
+                frames,
+                generation: generation,
+                immediate: false,
+                hopLatencyNanos: hopLatency)
+        }
+    }
+
+    @MainActor
+    private func commit(
+        _ frames: [UInt32: CVPixelBuffer],
+        generation: VideoFrameGeneration,
+        immediate: Bool,
+        hopLatencyNanos: UInt64
+    ) -> Bool {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let didCommit = generationGate.performIfCurrent(generation) {
             MainActor.assumeIsolated {
                 renderer.setBands(frames)
             }
-            RenderCommitStats.shared?.noteCommit(
-                immediate: false,
-                bandCount: frames.count,
-                hopLatencyNanos: hopLatency,
-                setBandsNanos: DispatchTime.now().uptimeNanoseconds &- started)
+            return true
         }
+        guard didCommit == true else { return false }
+        RenderCommitStats.shared?.noteCommit(
+            immediate: immediate,
+            bandCount: frames.count,
+            hopLatencyNanos: hopLatencyNanos,
+            setBandsNanos: DispatchTime.now().uptimeNanoseconds &- started)
+        return true
     }
 }

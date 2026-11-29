@@ -1,17 +1,23 @@
 import XCTest
+import RFBRendering
 @testable import rootshellVNC
 
 final class AtomicBandFrameAccumulatorTests: XCTestCase {
-    func testDecodedBandTrackerResetDropsRetiredGenerationSources() {
+    func testDecodedBandTrackerRejectsRetiredGenerationSources() {
         let tracker = DecodedBandTracker()
-        tracker.record(10)
-        tracker.record(11)
-        XCTAssertEqual(tracker.count, 2)
+        let retired = VideoFrameGeneration(streamGeneration: 1, mediaGeneration: 1)
+        let current = VideoFrameGeneration(streamGeneration: 2, mediaGeneration: 1)
+        tracker.beginGeneration(retired)
+        tracker.record(10, frameGeneration: retired)
+        tracker.record(11, frameGeneration: retired)
+        XCTAssertEqual(tracker.count(for: retired), 2)
 
-        tracker.reset()
-        tracker.record(20)
+        tracker.beginGeneration(current)
+        tracker.record(20, frameGeneration: retired)
+        tracker.record(20, frameGeneration: current)
 
-        XCTAssertEqual(tracker.count, 1)
+        XCTAssertEqual(tracker.count(for: retired), 0)
+        XCTAssertEqual(tracker.count(for: current), 1)
         XCTAssertEqual(tracker.frameCount, 1)
     }
 
