@@ -147,6 +147,9 @@ struct ConnectionSettingsForm: View {
                     Text(mode.title).tag(mode)
                 }
             }
+            Text("Uses native multitouch when the server supports it; otherwise uses gesture emulation.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             LabeledContent("Pointer Speed") {
                 Slider(value: $settings.pointerSpeed, in: 0.5...2.5, step: 0.1)
             }
@@ -169,6 +172,22 @@ struct ConnectionSettingsForm: View {
                     Text(mode.title(for: kind)).tag(mode)
                 }
             }
+
+            Toggle(isOn: $settings.smartKeyboard) {
+                Text("Smart Keyboard")
+                Text("Use cursor and local text layout after a tap to estimate typing intent. This is a heuristic; the server does not report text focus.")
+            }
+
+            #if os(iOS)
+            Picker("Keyboard Avoidance", selection: $settings.keyboardAvoidance) {
+                ForEach(KeyboardAvoidanceMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Text(settings.keyboardAvoidance.explanation)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            #endif
 
             Toggle("Send System Shortcuts", isOn: $settings.captureSystemShortcuts)
 
