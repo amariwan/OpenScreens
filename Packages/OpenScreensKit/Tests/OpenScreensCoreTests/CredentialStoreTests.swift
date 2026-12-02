@@ -22,6 +22,19 @@ struct CredentialStoreTests {
         #expect(credentials.password(for: studio) == "changed")
     }
 
+    @Test func readingAMissingPasswordReturnsNil() throws {
+        #expect(try credentials.readPassword(for: UUID()) == nil)
+    }
+
+    @Test func corruptedPasswordBytesAreNotAMissingPassword() throws {
+        let computer = UUID()
+        try storage.set(Data([0xFF]), account: "computer.\(computer.uuidString).vnc")
+
+        #expect(throws: SecretStorageError.self) {
+            _ = try credentials.readPassword(for: computer)
+        }
+    }
+
     @Test func screenSharingAndSSHPasswordsAreSeparate() throws {
         let computer = UUID()
 

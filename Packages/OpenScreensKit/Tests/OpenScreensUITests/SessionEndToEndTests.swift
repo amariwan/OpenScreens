@@ -14,6 +14,9 @@ struct SessionEndToEndTests {
     private func makeSession(
         password: String? = nil,
         image: CGImage? = DemoDesktop.testCard(),
+        storage: any SecretStorage = InMemorySecretStorage(),
+        quickConnect: Bool = false,
+        addressPassword: String? = nil,
         configure: (inout Computer) -> Void = { _ in }
     ) async throws -> (RemoteSession, RFBTestServer, AppModel) {
         let image = try #require(image)
@@ -28,13 +31,18 @@ struct SessionEndToEndTests {
         let model = AppModel(
             library: LibraryStore(fileURL: nil, backupsDirectory: nil),
             settings: AppSettings(defaults: defaults),
-            credentials: CredentialStore(storage: InMemorySecretStorage()))
+            credentials: CredentialStore(storage: storage))
         var computer = Computer(
             name: "Test", host: "127.0.0.1", port: Int(port), kind: .other,
             settings: .defaults(for: .other))
         configure(&computer)
-        computer = model.library.add(computer)
-        let session = model.sessions.open(computer)
+        let session: RemoteSession
+        if quickConnect {
+            session = model.sessions.open(ConnectionTarget(
+                host: computer.host, port: computer.port, password: addressPassword, kind: computer.kind))
+        } else {
+            session = model.sessions.open(model.library.add(computer))
+        }
         // Stand in for the canvas, which normally reports its size.
         session.viewport.viewSize = CGSize(width: 640, height: 400)
         return (session, server, model)
@@ -518,6 +526,122 @@ struct SessionEndToEndTests {
         #expect(model.library.computer(session.computer.id)?.lastConnectedAt != nil)
     }
 
+    @Test func anUnreadableSavedPasswordReportsTheKeychainFailure() async throws {
+        let (session, server, model) = try await makeSession(storage: UnreadableCredentials()) {
+            $0.kind = .mac
+        }
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+
+        session.start()
+
+        guard case .awaitingCredentials(let prompt) = session.phase else {
+            Issue.record("Expected a sign-in prompt")
+            return
+        }
+        #expect(prompt.message?.localizedCaseInsensitiveContains("keychain") == true)
+    }
+
+    @Test func anUnreadableSSHPasswordAllowsManualSignIn() async throws {
+        let (session, server, model) = try await makeSession(
+            storage: UnreadableCredentials(failingKind: .ssh)) {
+            $0.ssh.isEnabled = true
+            $0.ssh.host = $0.host
+            $0.ssh.port = $0.port
+            $0.ssh.username = "tunnel-user"
+            $0.ssh.authentication = .password
+        }
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+
+        session.start()
+
+        guard case .awaitingCredentials(let prompt) = session.phase else {
+            Issue.record("Expected an SSH sign-in prompt")
+            return
+        }
+        #expect(prompt.purpose == .secureTunnel)
+        #expect(prompt.username == "tunnel-user")
+        #expect(prompt.message?.contains("saved SSH password could not be read") == true)
+
+        // A manually entered password must bypass the failing Keychain read.
+        session.submitCredentials(username: "", password: "pilot", remember: false)
+        #expect(session.phase == .connecting)
+    }
+
+    @Test func aPasswordOnlyPromptPreservesTheSavedUsername() async throws {
+        let (session, server, model) = try await makeSession(
+            password: "pilot", storage: UnreadableCredentials()) {
+            $0.username = "existing-user"
+        }
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+        let computerID = session.computer.id
+        session.start()
+
+        guard case .awaitingCredentials(let prompt) = session.phase else {
+            Issue.record("Expected a sign-in prompt")
+            return
+        }
+        #expect(!prompt.asksForUsername)
+        #expect(prompt.username == "existing-user")
+
+        // The overlay sends an empty username when it has no username field.
+        session.submitCredentials(username: "", password: "pilot", remember: false)
+        try #require(await waitUntil { model.library.computer(computerID)?.lastConnectedAt != nil })
+        #expect(session.computer.username == "existing-user")
+        #expect(model.library.computer(computerID)?.username == "existing-user")
+    }
+
+    @Test func anAddressPasswordForQuickConnectNeverEntersTheKeychain() async throws {
+        let storage = InMemorySecretStorage()
+        let (session, server, model) = try await makeSession(
+            password: "pilot", storage: storage, quickConnect: true, addressPassword: "pilot")
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+
+        #expect(storage.accounts().isEmpty)
+        session.start()
+        #expect(await waitUntil { session.phase == .connected })
+        #expect(storage.accounts().isEmpty)
+    }
+
+    @Test func quickConnectRetriesWithTheEnteredPasswordWithoutStoringIt() async throws {
+        let storage = InMemorySecretStorage()
+        let (session, server, model) = try await makeSession(
+            password: "pilot", storage: storage, quickConnect: true)
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+
+        session.start()
+        try #require(await waitUntil {
+            if case .awaitingCredentials = session.phase { return true }
+            return false
+        })
+        session.submitCredentials(username: "", password: "pilot", remember: true)
+        try #require(await waitUntil { session.phase == .connected })
+        #expect(storage.accounts().isEmpty)
+
+        server.endSessions(announced: true)
+        try #require(await waitUntil {
+            if case .failed = session.phase { return true }
+            return false
+        })
+        session.retry()
+        #expect(await waitUntil { session.phase == .connected })
+        #expect(storage.accounts().isEmpty)
+    }
+
     @Test func aRefusedConnectionReportsFailure() async throws {
         let (session, server, model) = try await makeSession()
         // Nothing is listening once the server has stopped.
@@ -622,4 +746,19 @@ private struct Pixels {
             && abs(Int(data[offset + 1]) - color.1) <= tolerance
             && abs(Int(data[offset + 2]) - color.2) <= tolerance
     }
+}
+
+private struct UnreadableCredentials: SecretStorage {
+    struct ReadFailure: LocalizedError {
+        var errorDescription: String? { "The keychain could not be read." }
+    }
+
+    var failingKind: CredentialStore.Kind?
+
+    func data(account: String) throws -> Data? {
+        if let failingKind, !account.hasSuffix(".\(failingKind.rawValue)") { return nil }
+        throw ReadFailure()
+    }
+    func set(_ data: Data?, account: String) throws {}
+    func accounts() -> [String] { [] }
 }

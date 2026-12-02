@@ -37,7 +37,7 @@ public final class RemoteSession: Identifiable {
         }
 
         public var purpose: Purpose = .screenSharing
-        /// Why the user is being asked, when a previous attempt was rejected.
+        /// Why the user is being asked, when something went wrong.
         public var message: String?
         public var username: String
         public var asksForUsername: Bool
@@ -141,6 +141,8 @@ public final class RemoteSession: Identifiable {
     @ObservationIgnored private var observationTask: Task<Void, Never>?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
     @ObservationIgnored private var pendingCredentials: (username: String?, password: String, remember: Bool)?
+    /// A quick connection's password belongs only to its live session.
+    @ObservationIgnored private var quickCredentials: (username: String?, password: String)?
     /// What the user typed when asked to sign in to the SSH server.
     @ObservationIgnored private var enteredTunnelCredentials: (username: String, password: String, remember: Bool)?
     @ObservationIgnored private var hostKeyAnswer: CheckedContinuation<Bool, Never>?
@@ -183,6 +185,7 @@ public final class RemoteSession: Identifiable {
         computer: Computer,
         isSaved: Bool,
         persistsSettings: Bool = true,
+        initialPassword: String? = nil,
         library: LibraryStore,
         credentials: CredentialStore,
         settings: AppSettings,
@@ -201,6 +204,10 @@ public final class RemoteSession: Identifiable {
         self.knownHosts = knownHosts
         self.trustedServers = trustedServers
         self.previews = previews
+        if let initialPassword, !initialPassword.isEmpty, !isSaved {
+            let username = computer.username?.trimmingCharacters(in: .whitespaces) ?? ""
+            self.quickCredentials = (username.isEmpty ? nil : username, initialPassword)
+        }
         self.requestedQuality = computer.settings.quality
         let engine = VNCSession(configuration: Self.configuration(for: computer))
         self.engine = engine
@@ -329,8 +336,21 @@ public final class RemoteSession: Identifiable {
     public func start() {
         guard !hasEnded, engine.connectionState.canConnect, connectTask == nil else { return }
         failureMessage = nil
-        let saved = credentials.password(for: computer.id)
+        if let quickCredentials, !computer.kind.isApple || quickCredentials.username != nil {
+            connect(username: quickCredentials.username, password: quickCredentials.password, remember: false)
+            return
+        }
+
         let username = computer.username?.trimmingCharacters(in: .whitespaces) ?? ""
+        let saved: String?
+        do {
+            saved = isSaved ? try credentials.readPassword(for: computer.id) : nil
+        } catch {
+            credentialPrompt = CredentialPrompt(
+                message: "The saved password could not be read from the keychain. \(error.localizedDescription)",
+                username: username, asksForUsername: computer.kind.isApple)
+            return
+        }
 
         // A Mac always signs in with an account, so there is no point dialing
         // without one. Other servers may accept a connection with no password.
@@ -349,9 +369,12 @@ public final class RemoteSession: Identifiable {
         credentialPrompt = nil
         switch prompt.purpose {
         case .screenSharing:
-            connect(username: trimmed.isEmpty ? nil : trimmed, password: password, remember: remember)
+            let effectiveUsername = prompt.asksForUsername ? trimmed : prompt.username
+            let user = effectiveUsername.isEmpty ? nil : effectiveUsername
+            if !isSaved { quickCredentials = (user, password) }
+            connect(username: user, password: password, remember: isSaved && remember)
         case .secureTunnel:
-            enteredTunnelCredentials = (trimmed.isEmpty ? prompt.username : trimmed, password, remember)
+            enteredTunnelCredentials = (trimmed.isEmpty ? prompt.username : trimmed, password, isSaved && remember)
             if let pending = pendingCredentials {
                 connect(username: pending.username, password: pending.password, remember: pending.remember)
             } else {
@@ -381,9 +404,9 @@ public final class RemoteSession: Identifiable {
             case .ready(let user, let credential):
                 configuration.transportProvider = tunnelProvider(
                     username: user, credential: credential, failure: tunnelFailure)
-            case .needsSignIn(let user):
+            case .needsSignIn(let user, let message):
                 credentialPrompt = CredentialPrompt(
-                    purpose: .secureTunnel, message: nil,
+                    purpose: .secureTunnel, message: message,
                     username: user, asksForUsername: computer.ssh.username.isEmpty)
                 return
             case .missingKey:
@@ -436,6 +459,7 @@ public final class RemoteSession: Identifiable {
                 } else if reason.hasPrefix("TLS handshake failed") {
                     self.failureMessage = "A protected connection to the computer could not be set up. \(reason)"
                 } else {
+                    self.quickCredentials = nil
                     let needsUsername = reason == VNCProtocolError.usernameRequiredReason
                     self.credentialPrompt = CredentialPrompt(
                         message: needsUsername ? nil : Self.authenticationMessage(reason),
@@ -462,7 +486,7 @@ public final class RemoteSession: Identifiable {
 
     private enum TunnelIdentity {
         case ready(username: String, credential: SSHCredential)
-        case needsSignIn(username: String)
+        case needsSignIn(username: String, message: String? = nil)
         case missingKey
         /// The key may be there, but the keychain would not give it up.
         case unreadableKey(String)
@@ -494,9 +518,16 @@ public final class RemoteSession: Identifiable {
             return username.isEmpty ? .needsSignIn(username: "") : .ready(username: username, credential: .key(key))
         case .password:
             let tunnelsToItself = ssh.host.trimmingCharacters(in: .whitespaces).isEmpty
-            let password = enteredTunnelCredentials?.password
-                ?? credentials.password(for: computer.id, kind: .ssh)
-                ?? (tunnelsToItself && !screenSharingPassword.isEmpty ? screenSharingPassword : nil)
+            let password: String?
+            do {
+                password = try enteredTunnelCredentials?.password
+                    ?? (isSaved ? credentials.readPassword(for: computer.id, kind: .ssh) : nil)
+                    ?? (tunnelsToItself && !screenSharingPassword.isEmpty ? screenSharingPassword : nil)
+            } catch {
+                return .needsSignIn(
+                    username: username,
+                    message: "The saved SSH password could not be read from the keychain. \(error.localizedDescription)")
+            }
             guard let password, !username.isEmpty else {
                 return .needsSignIn(username: username)
             }
@@ -754,7 +785,7 @@ public final class RemoteSession: Identifiable {
         guard !hasEnded else { return }
         failureMessage = nil
         if engine.connectionState.canConnect, connectTask == nil {
-            if case .failed = engine.connectionState, pendingCredentials == nil {
+            if case .failed = engine.connectionState, pendingCredentials == nil, quickCredentials == nil {
                 engine.retryConnection()
             } else {
                 start()
@@ -778,6 +809,10 @@ public final class RemoteSession: Identifiable {
             }
         }
         hasEnded = true
+        quickCredentials = nil
+        pendingCredentials = nil
+        enteredTunnelCredentials = nil
+        attemptEndedWhileAsking = nil
         answerHostKey(trust: false)
         connectTask?.cancel()
         statisticsTask?.cancel()
@@ -835,7 +870,7 @@ public final class RemoteSession: Identifiable {
                 computer.username = pending.username
                 if isSaved { library.update(computer.id) { $0.username = pending.username } }
             }
-            if pending.remember {
+            if pending.remember, isSaved {
                 try? credentials.setPassword(pending.password, for: computer.id)
             }
         }

@@ -274,9 +274,6 @@ public final class InMemorySecretStorage: SecretStorage {
 }
 
 /// Passwords for saved computers.
-///
-/// A password that cannot be read is treated here like one that was never
-/// saved: the user is asked for it, which is what happens without one.
 public struct CredentialStore: Sendable {
     public enum Kind: String, CaseIterable, Sendable {
         /// The screen sharing (VNC or macOS account) password.
@@ -296,11 +293,20 @@ public struct CredentialStore: Sendable {
     }
 
     public func password(for id: UUID, kind: Kind = .screenSharing) -> String? {
-        stored(account(id, kind))
+        try? readPassword(for: id, kind: kind)
     }
 
-    private func stored(_ account: String) -> String? {
-        (try? storage.data(account: account)).flatMap { String(data: $0, encoding: .utf8) }
+    /// Reads a saved password, distinguishing missing data from a read failure.
+    public func readPassword(for id: UUID, kind: Kind = .screenSharing) throws -> String? {
+        try readString(account(id, kind))
+    }
+
+    private func readString(_ account: String) throws -> String? {
+        guard let data = try storage.data(account: account) else { return nil }
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw SecretStorageError(status: errSecDecode)
+        }
+        return value
     }
 
     /// Saves a password. `nil` or an empty string removes it.
@@ -323,7 +329,7 @@ public struct CredentialStore: Sendable {
 
     /// A secret that does not belong to a computer, such as an API token.
     public func secret(named name: String) -> String? {
-        stored("secret.\(name)")
+        try? readString("secret.\(name)")
     }
 
     public func setSecret(_ value: String?, named name: String) throws {

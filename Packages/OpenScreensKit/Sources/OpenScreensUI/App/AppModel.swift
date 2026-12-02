@@ -394,6 +394,7 @@ public final class SessionManager {
         let session = RemoteSession(
             computer: computer,
             isSaved: false,
+            initialPassword: target.password,
             library: library,
             credentials: credentials,
             settings: settings,
@@ -401,9 +402,6 @@ public final class SessionManager {
             knownHosts: knownHosts,
             trustedServers: trustedServers,
             previews: previews)
-        if let password = target.password, !password.isEmpty {
-            try? credentials.setPassword(password, for: computer.id)
-        }
         sessions.append(session)
         return session
     }
