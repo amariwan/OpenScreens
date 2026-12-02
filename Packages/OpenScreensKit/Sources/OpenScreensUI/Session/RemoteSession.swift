@@ -963,11 +963,18 @@ public final class RemoteSession: Identifiable {
     }
 
     /// Adds a quick connection to the library.
+    ///
+    /// The password it was opened with is saved along with it, as it was
+    /// when a quick connection kept its password in the keychain from the
+    /// start: saving the computer is when it is wanted there.
     public func saveToLibrary() {
         guard !isSaved else { return }
         computer = library.add(computer)
         isSaved = true
         library.markConnected(computer.id)
+        if let quickCredentials {
+            try? credentials.setPassword(quickCredentials.password, for: computer.id)
+        }
     }
 
     /// Tells the remote computer how much room there is, so a desktop that

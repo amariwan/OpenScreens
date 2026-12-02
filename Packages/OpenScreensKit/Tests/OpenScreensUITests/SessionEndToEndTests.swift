@@ -614,6 +614,26 @@ struct SessionEndToEndTests {
         #expect(storage.accounts().isEmpty)
     }
 
+    /// Saving a quick connection to the library keeps its password, as it
+    /// did when the password went to the keychain as soon as it was opened.
+    @Test func savingAQuickConnectionToTheLibraryKeepsItsPassword() async throws {
+        let storage = InMemorySecretStorage()
+        let (session, server, model) = try await makeSession(
+            password: "pilot", storage: storage, quickConnect: true, addressPassword: "pilot")
+        defer {
+            model.sessions.close(session)
+            server.stop()
+        }
+        session.start()
+        #expect(await waitUntil { session.phase == .connected })
+        #expect(storage.accounts().isEmpty)
+
+        session.saveToLibrary()
+
+        #expect(model.library.computer(session.computer.id) != nil)
+        #expect(CredentialStore(storage: storage).password(for: session.computer.id) == "pilot")
+    }
+
     @Test func quickConnectRetriesWithTheEnteredPasswordWithoutStoringIt() async throws {
         let storage = InMemorySecretStorage()
         let (session, server, model) = try await makeSession(
