@@ -379,7 +379,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
         setPointer(CGPoint(
             x: pointerLocation.x + motion.width * scale,
             y: pointerLocation.y + motion.height * scale))
-        if session.viewport.reveal(pointerLocation, margin: 36) {
+        if revealPointer() {
             positionCursor()
         }
     }

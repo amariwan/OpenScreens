@@ -558,6 +558,83 @@ struct ViewportTests {
         #expect(fitted.offset == .zero)
     }
 
+    @Test func revealUsesTheShortestPanOutOfAFloatingKeyboard() {
+        var viewport = zoomedViewport()
+        let pixel = CGPoint(x: 800, y: 600)
+        let keyboard = CGRect(x: 350, y: 250, width: 150, height: 200)
+        let scale = viewport.scale
+        let protected = keyboard.insetBy(dx: -8, dy: -8)
+
+        let moved = viewport.reveal(pixel, from: keyboard, margin: 8)
+        #expect(moved)
+
+        let point = viewport.viewPoint(for: pixel)
+        #expect(point == CGPoint(x: 341.5, y: 300))
+        #expect(!protected.contains(point))
+        #expect(viewport.scale == scale)
+    }
+
+    @Test func revealDoesNotMoveThePointerOutsideTheViewport() {
+        var viewport = zoomedViewport()
+        let pixel = CGPoint(x: 415, y: 600)
+        let keyboard = CGRect(x: 0, y: 250, width: 100, height: 100)
+
+        let movedFromEdge = viewport.reveal(pixel, from: keyboard)
+        #expect(movedFromEdge)
+
+        let point = viewport.viewPoint(for: pixel)
+        #expect(point.x == 15)
+        #expect(viewport.visibleRect.contains(point))
+        #expect(!keyboard.contains(point))
+    }
+
+    @Test func revealTriesAnotherDirectionWhenTheNearestPanIsClamped() {
+        var viewport = zoomedViewport()
+        viewport.pan(by: CGSize(width: -400, height: 0))
+        let pixel = CGPoint(x: 815, y: 600)
+        let keyboard = CGRect(x: 5, y: 250, width: 115, height: 100)
+
+        let movedWhenClamped = viewport.reveal(pixel, from: keyboard)
+        #expect(movedWhenClamped)
+
+        let point = viewport.viewPoint(for: pixel)
+        #expect(point.x == 15)
+        #expect(viewport.visibleRect.contains(point))
+        #expect(!keyboard.contains(point))
+    }
+
+    @Test func revealKeepsThePointerVisibleWhenTheKeyboardMarginDoesNotFit() {
+        var viewport = zoomedViewport()
+        let pixel = CGPoint(x: 800, y: 600)
+        let keyboard = CGRect(x: 0, y: 0, width: 800, height: 585)
+
+        let moved = viewport.reveal(pixel, from: keyboard, margin: 20)
+
+        #expect(moved)
+        let point = viewport.viewPoint(for: pixel)
+        #expect(viewport.visibleRect.contains(point))
+        #expect(!keyboard.contains(point))
+    }
+
+    @Test func revealLeavesAnUncoveredOrUnmovableViewportAlone() {
+        var viewport = zoomedViewport()
+        let before = viewport
+        let pixel = CGPoint(x: 800, y: 600)
+        let movedWhenUncovered = viewport.reveal(pixel, from: CGRect(x: 0, y: 0, width: 50, height: 50))
+        #expect(!movedWhenUncovered)
+        let movedWhenCovered = viewport.reveal(pixel, from: viewport.visibleRect)
+        #expect(!movedWhenCovered)
+        let movedWithEmptyObstruction = viewport.reveal(pixel, from: .zero)
+        #expect(!movedWithEmptyObstruction)
+        #expect(viewport == before)
+
+        viewport.reset()
+        let fitted = viewport
+        let movedWhenFitted = viewport.reveal(pixel, from: CGRect(x: 350, y: 250, width: 150, height: 200))
+        #expect(!movedWhenFitted)
+        #expect(viewport == fitted)
+    }
+
     // MARK: Changes around the viewport
 
     @Test func changingTheScalingModeStartsFromItsDefaultLayout() {

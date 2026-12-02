@@ -268,6 +268,45 @@ public struct Viewport: Equatable, Sendable {
         return offset != before
     }
 
+    /// Pans a point away from a floating obstruction without changing zoom.
+    /// The point takes priority over the margin when there is not room for both.
+    @discardableResult
+    public mutating func reveal(_ remotePoint: CGPoint, from obstruction: CGRect, margin: CGFloat = 0) -> Bool {
+        guard isReady, !obstruction.isNull, !obstruction.isEmpty else { return false }
+        let visible = visibleRect
+        let point = viewPoint(for: remotePoint)
+        let margin = max(0, margin)
+        let preferred = obstruction.insetBy(dx: -margin, dy: -margin)
+        guard visible.contains(point), preferred.contains(point) else { return false }
+
+        var destination = offsetRevealing(remotePoint, at: point, outside: preferred, in: visible)
+        if destination == nil, margin > 0, obstruction.contains(point) {
+            destination = offsetRevealing(remotePoint, at: point, outside: obstruction, in: visible)
+        }
+        guard let destination else { return false }
+        offset = destination
+        return true
+    }
+
+    private func offsetRevealing(
+        _ remotePoint: CGPoint, at point: CGPoint, outside obstruction: CGRect, in visible: CGRect
+    ) -> CGSize? {
+        let pixel = 1 / max(1, backingScale)
+        let moves = [
+            CGSize(width: obstruction.minX - point.x - pixel, height: 0),
+            CGSize(width: obstruction.maxX - point.x + pixel, height: 0),
+            CGSize(width: 0, height: obstruction.minY - point.y - pixel),
+            CGSize(width: 0, height: obstruction.maxY - point.y + pixel),
+        ]
+        for move in moves.sorted(by: { abs($0.width) + abs($0.height) < abs($1.width) + abs($1.height) }) {
+            var candidate = self
+            candidate.pan(by: move)
+            let moved = candidate.viewPoint(for: remotePoint)
+            if visible.contains(moved), !obstruction.contains(moved) { return candidate.offset }
+        }
+        return nil
+    }
+
     /// Keeps the picture from being dragged away from the view: an axis that
     /// fits is centred, and one that does not can only pan as far as its edges.
     ///

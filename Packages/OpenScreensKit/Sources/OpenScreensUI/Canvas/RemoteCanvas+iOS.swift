@@ -65,6 +65,10 @@ public final class RemoteCanvasView: UIView {
     var showsSoftwareKeyboard = false
     let emptyInputView = UIView(frame: .zero)
     var keyboardAccessory: UIView?
+    // UIKit reports the end frame in screen coordinates. Convert it again
+    // when the canvas moves or is resized rather than keeping stale bounds.
+    private var keyboardEndFrame: CGRect?
+    private var floatingKeyboardFrame = CGRect.null
 
     /// Whether a drag of files from another app is over the picture.
     var isReceivingFileDrag = false
@@ -125,6 +129,11 @@ public final class RemoteCanvasView: UIView {
             }
         } else {
             isTracking = false
+            keyboardEndFrame = nil
+            floatingKeyboardFrame = .null
+            if session.canvasBridge.canvas === self {
+                session.canvasBridge.keyboardInset = 0
+            }
             releaseAllInput()
             stopMomentum()
             stopEdgePan()
@@ -178,6 +187,8 @@ public final class RemoteCanvasView: UIView {
 
     /// Pushes the view's size and the space to keep clear into the viewport.
     func updateViewportGeometry() {
+        let previousVisibleRect = session.viewport.visibleRect
+        let floatingFrameChanged = updateKeyboardObstruction()
         let scale = displayScale
         if session.viewport.viewSize != bounds.size {
             session.viewport.viewSize = bounds.size
@@ -207,6 +218,9 @@ public final class RemoteCanvasView: UIView {
             if cover > 0, hasPlacedPointer {
                 session.viewport.reveal(pointerLocation, margin: 36)
             }
+        }
+        if hasPlacedPointer, floatingFrameChanged || session.viewport.visibleRect != previousVisibleRect {
+            revealPointerFromFloatingKeyboard()
         }
         session.viewDidResize(to: uncovered, displayScale: scale)
     }
@@ -270,12 +284,15 @@ public final class RemoteCanvasView: UIView {
                     y: min(max(0, pointerLocation.y), max(0, pictureSize.height - 1)))
             }
         }
-        if isANewPicture, session.viewport.bottomCover > 0 {
-            // A picture of another size, with part of the view covered:
-            // where the last one had been slid to means nothing for this
-            // one. From its top, then as far as it takes to show the pointer.
-            session.viewport.pan(by: CGSize(width: 0, height: bounds.height * 100))
-            session.viewport.reveal(pointerLocation, margin: 36)
+        if isANewPicture, hasPlacedPointer {
+            if session.viewport.bottomCover > 0 {
+                // A picture of another size starts from its top when the
+                // keyboard or trackpad deck covers the bottom of the view.
+                session.viewport.pan(by: CGSize(width: 0, height: bounds.height * 100))
+                revealPointer()
+            } else if !floatingKeyboardFrame.isNull {
+                revealPointer()
+            }
         }
         let content = session.viewport.contentRect
         let area = session.viewport.usableRect
@@ -410,6 +427,25 @@ public final class RemoteCanvasView: UIView {
 
     // MARK: - Keyboard frame
 
+    /// Avoid the floating keyboard rather than panning towards an inset
+    /// that would immediately put the pointer under it again.
+    @discardableResult
+    func revealPointer() -> Bool {
+        guard !floatingKeyboardFrame.isNull else {
+            return session.viewport.reveal(pointerLocation, margin: 36)
+        }
+        let viewport = session.viewport
+        if !viewport.visibleRect.contains(viewport.viewPoint(for: pointerLocation)) {
+            session.viewport.reveal(pointerLocation, margin: 36)
+        }
+        revealPointerFromFloatingKeyboard()
+        return session.viewport.offset != viewport.offset
+    }
+
+    private func revealPointerFromFloatingKeyboard() {
+        session.viewport.reveal(pointerLocation, from: floatingKeyboardFrame, margin: 12)
+    }
+
     /// Tracks how much of the view the on-screen keyboard covers, so the
     /// picture can move out from under it.
     private func observeKeyboardFrame() {
@@ -426,28 +462,43 @@ public final class RemoteCanvasView: UIView {
     }
 
     @objc private func keyboardFrameWillChange(_ notification: Notification) {
-        guard let window,
+        guard let window, isFirstResponder,
               let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-        // The frame is in screen coordinates; a floating or undocked keyboard
-        // does not reach the bottom edge and should not push the picture.
-        let local = convert(frame, from: window.screen.coordinateSpace)
-        let isDocked = local.maxY >= bounds.maxY - 1 && local.width >= bounds.width - 1
-        let covered = isDocked ? max(0, bounds.maxY - local.minY) : 0
-        setKeyboardInset(covered, notification: notification)
+        if let screen = notification.object as? UIScreen, screen !== window.screen { return }
+        setKeyboardEndFrame(frame, notification: notification)
     }
 
     @objc private func keyboardWillHide(_ notification: Notification) {
-        setKeyboardInset(0, notification: notification)
+        if let screen = notification.object as? UIScreen, screen !== window?.screen { return }
+        setKeyboardEndFrame(nil, notification: notification)
     }
 
-    private func setKeyboardInset(_ inset: CGFloat, notification: Notification) {
-        guard session.canvasBridge.keyboardInset != inset else { return }
+    private func setKeyboardEndFrame(_ frame: CGRect?, notification: Notification) {
+        guard keyboardEndFrame != frame else { return }
+        keyboardEndFrame = frame
         let duration = notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-        session.canvasBridge.keyboardInset = inset
         UIView.animate(withDuration: duration) {
             self.updateViewportGeometry()
             self.layoutIfNeeded()
         }
+    }
+
+    private func updateKeyboardObstruction() -> Bool {
+        let localFrame: CGRect?
+        if let window, let keyboardEndFrame {
+            localFrame = convert(keyboardEndFrame, from: window.screen.coordinateSpace)
+        } else {
+            localFrame = nil
+        }
+        let obstruction = KeyboardObstruction(frame: localFrame, in: bounds)
+        if session.canvasBridge.keyboardInset != obstruction.bottomInset {
+            session.canvasBridge.keyboardInset = obstruction.bottomInset
+        }
+
+        let floating = obstruction.floatingFrame
+        guard floating != floatingKeyboardFrame else { return false }
+        floatingKeyboardFrame = floating
+        return true
     }
 
     // MARK: - Foldables
